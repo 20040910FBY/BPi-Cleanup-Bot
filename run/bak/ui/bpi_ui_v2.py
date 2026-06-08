@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+BPi - BottlePick AI UI
+
+V2 修复：外置相机 topic 兼容、UI 标定备用输入、停止进程非阻塞。
+
+功能：
+- 分步/一键启动 Robomaster、雷达、外置相机、Nav2、RViz、BottlePick 主程序
+- 显示 /map、coverage_preview_path、/plan、AMCL 位姿与实际轨迹
+- 在 UI 中完成 2D Pose Estimate，并发布 /initialpose
+- 显示内置/外置摄像头图像
+- 向 integrated_coverage_bottle_node_v36.py 发送 G 开始任务
+
+运行前：
+    sudo apt install python3-pyqt5
+    source /opt/ros/<distro>/setup.bash
+    source ~/你的工作空间/install/setup.bash
+    python3 bpi_ui.py
+"""
+
+import os
+import sys
+import time
+import math
+import signal
+import subprocess
+import threading
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from PyQt5.QtCore import Qt, QThread, QObject, pyqtSignal, pyqtSlot, QTimer, QPointF, QRectF
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QBrush, QPolygonF, QTextCursor, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout,
+    QHBoxLayout, QGridLayout, QSplitter, QTextEdit, QLineEdit, QPlainTextEdit,
+    QGroupBox, QFormLayout, QScrollArea, QMessageBox, QTabWidget, QCheckBox
+)
+
+try:
+    import rclpy
+    from rclpy.node import Node
+    from sensor_msgs.msg import Image, Range
+    from nav_msgs.msg import OccupancyGrid, Path as RosPath
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from cv_bridge import CvBridge
+except Exception as e:
+    rclpy = None
+    ROS_IMPORT_ERROR = e
+else:
+    ROS_IMPORT_ERROR = None
+
+DEFAULT_WORKDIR = os.path.expanduser("~/Downloads")
+
+DEFAULT_COMMANDS = {
+    "chassis": "ros2 launch robomaster_ros main.launch model:=ep conn_type:=rndis tof_0:=true tof.enabled:=true",
+    "lidar": "ros2 launch ydlidar_ros2_driver x3_ydlidar_launch.py",
+    "external_camera": "python3 usb_cam_node.py",
+    "nav2": "ros2 launch nav2_bringup bringup_launch.py use_sim_time:=False map:=/home/jetson/Desktop/stadium_coverage_node/my_map.yaml params_file:=/home/jetson/my_nav2_params.yaml use_composition:=False",
+    "rviz": "ros2 run rviz2 rviz2 -d $(ros2 pkg prefix nav2_bringup)/share/nav2_bringup/rviz/nav2_default_view.rviz",
+    "bottlepick": (
+        "python3 integrated_coverage_bottle_node_v36.py --ros-args "
+        "-p dropoff_x:=-6.4 -p dropoff_y:=1.15 -p dropoff_yaw:=3.1416 "
+        "-p can_dropoff_x:=-6.4 -p can_dropoff_y:=3.5 -p can_dropoff_yaw:=3.1416 "
+        "-p grab_required_aligned_frames:=1 -p coverage_grid_axis:=col "
+        "-p coverage_op_width:=0.25 -p coverage_endpoint_trim_m:=0.20 "
+        "-p coverage_cell_erosion_m:=0.30 -p coverage_swath_min_clearance_m:=0.30 "
+        "-p coverage_grid_min_segment_m:=0.50 -p coverage_inner_obstacle_keepout_m:=0.55 "
+        "-p coverage_near_obstacle_min_clearance_m:=0.60"
+    ),
+}
+
+DEFAULT_TOPICS = {
+    "map": "/map",
+    "amcl_pose": "/amcl_pose",
+    "coverage_path": "/coverage_preview_path",
+    "nav_plan": "/plan",
+    "internal_camera": "/camera/image_color",
+    "external_camera": "/external_cam/image",
+    "tof": "/range_0",
+    "initialpose": "/initialpose",
+}
+
+
+def qimage_from_rgb(rgb: np.ndarray) -> QImage:
+    if rgb is None or rgb.size == 0:
+        return QImage()
+    if rgb.ndim == 2:
+        rgb = np.dstack([rgb, rgb, rgb])
+    rgb = np.ascontiguousarray(rgb[:, :, :3])
+    h, w = rgb.shape[:2]
+    return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+
+
+def quat_to_yaw(q) -> float:
+    siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+    cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+class ManagedProcess(QObject):
+    log = pyqtSignal(str, str)
+    state = pyqtSignal(str, str)
+
+    def __init__(self, key: str, title: str, command: str, cwd: str):
+        super().__init__()
+        self.key = key
+        self.title = title
+        self.command = command
+        self.cwd = cwd
+        self.proc: Optional[subprocess.Popen] = None
+        self.stopping = False
+
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        if self.running():
+            self.log.emit(self.key, f"[{self.title}] 已经在运行。\n")
+            return
+        self.stopping = False
+        self.log.emit(self.key, f"\n========== 启动 {self.title} ==========\n$ {self.command}\n")
+        try:
+            self.proc = subprocess.Popen(
+                self.command,
+                shell=True,
+                cwd=self.cwd if os.path.isdir(self.cwd) else None,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                preexec_fn=os.setsid,
+                executable="/bin/bash",
+            )
+        except Exception as e:
+            self.state.emit(self.key, "error")
+            self.log.emit(self.key, f"[{self.title}] 启动失败：{e}\n")
+            return
+        self.state.emit(self.key, "running")
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _read_stdout(self):
+        try:
+            for line in self.proc.stdout:
+                self.log.emit(self.key, line)
+        except Exception as e:
+            self.log.emit(self.key, f"[{self.title}] 日志读取异常：{e}\n")
+
+    def _watch(self):
+        rc = self.proc.wait()
+        if self.stopping:
+            self.state.emit(self.key, "stopped")
+            self.log.emit(self.key, f"[{self.title}] 已停止，退出码={rc}\n")
+        elif rc == 0:
+            self.state.emit(self.key, "finished")
+            self.log.emit(self.key, f"[{self.title}] 已结束。\n")
+        else:
+            self.state.emit(self.key, "error")
+            self.log.emit(self.key, f"[{self.title}] 异常退出，退出码={rc}\n")
+
+    def send(self, text: str):
+        if not self.running() or self.proc.stdin is None:
+            self.log.emit(self.key, f"[{self.title}] 未运行，无法发送输入。\n")
+            return
+        try:
+            self.proc.stdin.write(text)
+            self.proc.stdin.flush()
+            self.log.emit(self.key, f"[{self.title}] 已发送输入：{text!r}\n")
+        except Exception as e:
+            self.log.emit(self.key, f"[{self.title}] 发送输入失败：{e}\n")
+
+    def stop(self):
+        # V2：停止进程不在 UI 主线程里等待，避免“停止全部”看起来没反应。
+        threading.Thread(target=self._stop_impl, daemon=True).start()
+
+    def _stop_impl(self):
+        if not self.running():
+            self.state.emit(self.key, "stopped")
+            return
+        self.stopping = True
+        self.log.emit(self.key, f"[{self.title}] 正在停止...\n")
+
+        pid = self.proc.pid
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGINT)
+        except Exception:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+
+        self.log.emit(self.key, f"[{self.title}] SIGINT 未退出，发送 SIGTERM...\n")
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except Exception:
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+
+        self.log.emit(self.key, f"[{self.title}] SIGTERM 未退出，发送 SIGKILL...\n")
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+class RosWorker(QObject):
+    map_signal = pyqtSignal(object)
+    pose_signal = pyqtSignal(object)
+    coverage_path_signal = pyqtSignal(object)
+    nav_path_signal = pyqtSignal(object)
+    image_signal = pyqtSignal(str, object)
+    tof_signal = pyqtSignal(float)
+    status_signal = pyqtSignal(str)
+    error_signal = pyqtSignal(str)
+
+    def __init__(self, topics: Dict[str, str]):
+        super().__init__()
+        self.topics = dict(topics)
+        self.pending_topics = dict(topics)
+        self.need_recreate = True
+        self.running = True
+        self.node = None
+        self.bridge = None
+        self.initialpose_pub = None
+        self.traj: List[Tuple[float, float]] = []
+
+    @pyqtSlot(dict)
+    def apply_topics(self, topics: Dict[str, str]):
+        self.pending_topics = dict(topics)
+        self.need_recreate = True
+
+    @pyqtSlot(float, float, float)
+    def publish_initial_pose(self, x: float, y: float, yaw: float):
+        if self.node is None or self.initialpose_pub is None:
+            self.status_signal.emit("ROS 未连接，无法发布初始位姿")
+            return
+        msg = PoseWithCovarianceStamped()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.frame_id = "map"
+        msg.pose.pose.position.x = float(x)
+        msg.pose.pose.position.y = float(y)
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        cov = [0.0] * 36
+        cov[0] = 0.25
+        cov[7] = 0.25
+        cov[35] = 0.0685
+        msg.pose.covariance = cov
+        self.initialpose_pub.publish(msg)
+        self.status_signal.emit(f"已发布初始位姿：x={x:.2f}, y={y:.2f}, yaw={yaw:.2f}")
+
+    def stop(self):
+        self.running = False
+
+    def run(self):
+        if ROS_IMPORT_ERROR is not None or rclpy is None:
+            self.error_signal.emit(f"ROS Python 包导入失败：{ROS_IMPORT_ERROR}")
+            return
+        try:
+            if not rclpy.ok():
+                rclpy.init(args=None)
+            self.node = Node("bpi_ui_node")
+            self.bridge = CvBridge()
+            self._create_interfaces(self.pending_topics)
+            self.status_signal.emit("已连接")
+            while self.running and rclpy.ok():
+                if self.need_recreate:
+                    self._recreate_node()
+                    self._create_interfaces(self.pending_topics)
+                    self.need_recreate = False
+                    self.status_signal.emit("Topic 已更新")
+                rclpy.spin_once(self.node, timeout_sec=0.05)
+        except Exception as e:
+            self.error_signal.emit(str(e))
+        finally:
+            try:
+                if self.node is not None:
+                    self.node.destroy_node()
+            except Exception:
+                pass
+
+    def _recreate_node(self):
+        try:
+            if self.node is not None:
+                self.node.destroy_node()
+        except Exception:
+            pass
+        self.node = Node("bpi_ui_node")
+        self.bridge = CvBridge()
+        self.initialpose_pub = None
+
+    def _create_interfaces(self, topics: Dict[str, str]):
+        self.topics = dict(topics)
+        n = self.node
+        n.create_subscription(OccupancyGrid, topics["map"], self._map_cb, 1)
+        n.create_subscription(PoseWithCovarianceStamped, topics["amcl_pose"], self._pose_cb, 10)
+        n.create_subscription(RosPath, topics["coverage_path"], self._coverage_path_cb, 1)
+        n.create_subscription(RosPath, topics["nav_plan"], self._nav_path_cb, 1)
+        n.create_subscription(Image, topics["internal_camera"], lambda m: self._image_cb("internal", m), 1)
+
+        # V2：外置摄像头 topic 兼容。
+        # 你的 integrated 节点用 /external_cam/image，但有些 usb_cam 节点默认发 /image_raw 或 /usb_cam/image_raw。
+        # UI 同时监听这些常见 Image topic，只要其中一个有图像就能显示。
+        external_candidates = []
+        for topic_name in (
+            topics.get("external_camera", "/external_cam/image"),
+            "/external_cam/image",
+            "/image_raw",
+            "/usb_cam/image_raw",
+            "/usb_cam_node/image_raw",
+        ):
+            if topic_name and topic_name not in external_candidates:
+                external_candidates.append(topic_name)
+        for topic_name in external_candidates:
+            n.create_subscription(Image, topic_name, lambda m, tn=topic_name: self._image_cb("external", m), 1)
+
+        n.create_subscription(Range, topics["tof"], self._tof_cb, 10)
+        self.initialpose_pub = n.create_publisher(PoseWithCovarianceStamped, topics["initialpose"], 10)
+
+    def _map_cb(self, msg: OccupancyGrid):
+        w, h = msg.info.width, msg.info.height
+        if w <= 0 or h <= 0:
+            return
+        data = np.array(msg.data, dtype=np.int16).reshape((h, w))
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        img[data < 0] = (62, 70, 82)
+        img[(data >= 0) & (data < 50)] = (232, 236, 244)
+        img[data >= 50] = (24, 28, 36)
+        img = np.flipud(img)
+        self.map_signal.emit({
+            "image": img,
+            "resolution": float(msg.info.resolution),
+            "origin_x": float(msg.info.origin.position.x),
+            "origin_y": float(msg.info.origin.position.y),
+            "width": int(w),
+            "height": int(h),
+        })
+
+    def _pose_cb(self, msg: PoseWithCovarianceStamped):
+        x = float(msg.pose.pose.position.x)
+        y = float(msg.pose.pose.position.y)
+        yaw = quat_to_yaw(msg.pose.pose.orientation)
+        self.traj.append((x, y))
+        self.traj = self.traj[-2500:]
+        self.pose_signal.emit({"x": x, "y": y, "yaw": yaw, "traj": list(self.traj)})
+
+    def _coverage_path_cb(self, msg: RosPath):
+        self.coverage_path_signal.emit([(float(p.pose.position.x), float(p.pose.position.y)) for p in msg.poses])
+
+    def _nav_path_cb(self, msg: RosPath):
+        self.nav_path_signal.emit([(float(p.pose.position.x), float(p.pose.position.y)) for p in msg.poses])
+
+    def _image_cb(self, name: str, msg: Image):
+        try:
+            bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+            self.image_signal.emit(name, bgr[:, :, ::-1].copy())
+        except Exception as e:
+            self.status_signal.emit(f"{name} 图像转换失败：{e}")
+
+    def _tof_cb(self, msg: Range):
+        self.tof_signal.emit(float(msg.range) * 1000.0)
+
+
+class MapView(QWidget):
+    request_initial_pose = pyqtSignal(float, float, float)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(540, 430)
+        self.map_img: Optional[QImage] = None
+        self.map_info = None
+        self.coverage_path: List[Tuple[float, float]] = []
+        self.nav_path: List[Tuple[float, float]] = []
+        self.traj: List[Tuple[float, float]] = []
+        self.robot_pose: Optional[Tuple[float, float, float]] = None
+        self.scale = 1.0
+        self.base_scale = 1.0
+        self.offset = QPointF(0, 0)
+        self.user_zoomed = False
+        self.pose_mode = False
+        self.pose_start: Optional[QPointF] = None
+        self.pose_current: Optional[QPointF] = None
+        self.panning = False
+        self.pan_last = QPointF(0, 0)
+        self.show_coverage = True
+        self.show_nav = True
+        self.show_traj = True
+
+    def set_map(self, info: dict):
+        self.map_info = info
+        self.map_img = qimage_from_rgb(info["image"])
+        if not self.user_zoomed:
+            self.fit_to_view()
+        self.update()
+
+    def set_pose(self, pose: dict):
+        self.robot_pose = (pose["x"], pose["y"], pose["yaw"])
+        self.traj = pose.get("traj", self.traj)
+        self.update()
+
+    def set_coverage_path(self, pts):
+        self.coverage_path = list(pts)
+        self.update()
+
+    def set_nav_path(self, pts):
+        self.nav_path = list(pts)
+        self.update()
+
+    def fit_to_view(self):
+        if self.map_img is None or self.map_img.isNull():
+            return
+        margin = 24
+        sx = (self.width() - 2 * margin) / max(1, self.map_img.width())
+        sy = (self.height() - 2 * margin) / max(1, self.map_img.height())
+        self.base_scale = max(0.05, min(sx, sy))
+        self.scale = self.base_scale
+        self.offset = QPointF(
+            (self.width() - self.map_img.width() * self.scale) / 2.0,
+            (self.height() - self.map_img.height() * self.scale) / 2.0,
+        )
+        self.user_zoomed = False
+        self.update()
+
+    def resizeEvent(self, e):
+        if not self.user_zoomed:
+            self.fit_to_view()
+        super().resizeEvent(e)
+
+    def world_to_pixel(self, x: float, y: float) -> QPointF:
+        if not self.map_info:
+            return QPointF(0, 0)
+        res = self.map_info["resolution"]
+        px = (x - self.map_info["origin_x"]) / res
+        py = self.map_info["height"] - 1 - (y - self.map_info["origin_y"]) / res
+        return QPointF(px, py)
+
+    def pixel_to_world(self, p: QPointF) -> Tuple[float, float]:
+        res = self.map_info["resolution"]
+        x = p.x() * res + self.map_info["origin_x"]
+        y = (self.map_info["height"] - 1 - p.y()) * res + self.map_info["origin_y"]
+        return float(x), float(y)
+
+    def pix_to_screen(self, p: QPointF) -> QPointF:
+        return QPointF(self.offset.x() + p.x() * self.scale, self.offset.y() + p.y() * self.scale)
+
+    def screen_to_pix(self, p: QPointF) -> QPointF:
+        return QPointF((p.x() - self.offset.x()) / self.scale, (p.y() - self.offset.y()) / self.scale)
+
+    def world_to_screen(self, x: float, y: float) -> QPointF:
+        return self.pix_to_screen(self.world_to_pixel(x, y))
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#08111f"))
+        p.setPen(QPen(QColor("#14233a"), 1))
+        for x in range(0, self.width(), 32):
+            p.drawLine(x, 0, x, self.height())
+        for y in range(0, self.height(), 32):
+            p.drawLine(0, y, self.width(), y)
+        if self.map_img is None or self.map_img.isNull():
+            p.setPen(QColor("#9ca3af"))
+            p.setFont(QFont("Arial", 15))
+            p.drawText(self.rect(), Qt.AlignCenter, "等待 /map 地图数据...")
+            return
+        rect = QRectF(self.offset.x(), self.offset.y(), self.map_img.width() * self.scale, self.map_img.height() * self.scale)
+        p.drawImage(rect, self.map_img)
+        p.setPen(QPen(QColor("#334155"), 2))
+        p.drawRect(rect)
+        if self.show_coverage:
+            self.draw_line(p, self.coverage_path, QColor("#22d3ee"), 2.4)
+        if self.show_nav:
+            self.draw_line(p, self.nav_path, QColor("#f59e0b"), 2.0)
+        if self.show_traj:
+            self.draw_line(p, self.traj, QColor("#a7f3d0"), 1.8)
+        if self.robot_pose:
+            self.draw_robot(p, *self.robot_pose)
+        if self.pose_mode:
+            p.setPen(QPen(QColor("#60a5fa"), 2, Qt.DashLine))
+            if self.pose_start:
+                p.drawEllipse(self.pose_start, 6, 6)
+                if self.pose_current:
+                    p.drawLine(self.pose_start, self.pose_current)
+            p.setPen(QColor("#bfdbfe"))
+            p.drawText(16, self.height() - 18, "2D 标定模式：按下并拖动，松开发送 /initialpose")
+        self.draw_legend(p)
+
+    def draw_line(self, p: QPainter, pts: List[Tuple[float, float]], color: QColor, width: float):
+        if len(pts) < 2:
+            return
+        pen = QPen(color, width)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        last = self.world_to_screen(*pts[0])
+        for xy in pts[1:]:
+            cur = self.world_to_screen(*xy)
+            p.drawLine(last, cur)
+            last = cur
+
+    def draw_robot(self, p: QPainter, x: float, y: float, yaw: float):
+        c = self.world_to_screen(x, y)
+        p.setBrush(QBrush(QColor("#10b981")))
+        p.setPen(QPen(QColor("#ecfdf5"), 2))
+        p.drawEllipse(c, 9, 9)
+        end = QPointF(c.x() + math.cos(yaw) * 28, c.y() - math.sin(yaw) * 28)
+        p.setPen(QPen(QColor("#ecfdf5"), 3))
+        p.drawLine(c, end)
+        a1, a2 = yaw + math.pi * 0.75, yaw - math.pi * 0.75
+        q1 = QPointF(end.x() + math.cos(a1) * 10, end.y() - math.sin(a1) * 10)
+        q2 = QPointF(end.x() + math.cos(a2) * 10, end.y() - math.sin(a2) * 10)
+        p.setBrush(QBrush(QColor("#ecfdf5")))
+        p.drawPolygon(QPolygonF([end, q1, q2]))
+
+    def draw_legend(self, p: QPainter):
+        p.setPen(QPen(QColor("#1e293b"), 1))
+        p.setBrush(QBrush(QColor(15, 23, 42, 225)))
+        p.drawRoundedRect(QRectF(14, 14, 190, 104), 12, 12)
+        items = [("覆盖路径", "#22d3ee", len(self.coverage_path)), ("Nav2路径", "#f59e0b", len(self.nav_path)), ("实际轨迹", "#a7f3d0", len(self.traj)), ("机器人", "#10b981", 1 if self.robot_pose else 0)]
+        y = 38
+        p.setFont(QFont("Arial", 10))
+        for name, color, n in items:
+            p.setPen(QPen(QColor(color), 4))
+            p.drawLine(28, y - 4, 50, y - 4)
+            p.setPen(QColor("#e5e7eb"))
+            p.drawText(60, y, f"{name}  {n}")
+            y += 20
+
+    def wheelEvent(self, e):
+        if self.map_img is None:
+            return
+        old = self.scale
+        factor = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        self.scale = max(self.base_scale * 0.4, min(self.scale * factor, self.base_scale * 20.0))
+        m = QPointF(e.pos())
+        before = (m - self.offset) / old
+        self.offset = m - before * self.scale
+        self.user_zoomed = True
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.pose_mode:
+            self.pose_start = QPointF(e.pos())
+            self.pose_current = QPointF(e.pos())
+            self.update()
+            return
+        if e.button() in (Qt.LeftButton, Qt.RightButton, Qt.MiddleButton):
+            self.panning = True
+            self.pan_last = QPointF(e.pos())
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        if self.pose_mode and self.pose_start is not None:
+            self.pose_current = QPointF(e.pos())
+            self.update()
+            return
+        if self.panning:
+            cur = QPointF(e.pos())
+            self.offset += cur - self.pan_last
+            self.pan_last = cur
+            self.user_zoomed = True
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.pose_mode and self.pose_start is not None:
+            s, cur = self.pose_start, QPointF(e.pos())
+            yaw = 0.0 if (cur - s).manhattanLength() < 6 else math.atan2(-(cur.y() - s.y()), cur.x() - s.x())
+            x, y = self.pixel_to_world(self.screen_to_pix(s))
+            self.request_initial_pose.emit(x, y, yaw)
+            self.pose_start = None
+            self.pose_current = None
+            self.pose_mode = False
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            return
+        self.panning = False
+        self.setCursor(Qt.ArrowCursor)
+
+    def set_pose_mode(self, on: bool):
+        self.pose_mode = on
+        self.pose_start = None
+        self.pose_current = None
+        self.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+        self.update()
+
+
+class StatusCard(QFrame):
+    def __init__(self, title: str):
+        super().__init__()
+        self.setObjectName("StatusCard")
+        self.dot = QLabel()
+        self.dot.setFixedSize(12, 12)
+        self.title = QLabel(title)
+        self.title.setObjectName("CardTitle")
+        self.state = QLabel("未启动")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.addWidget(self.dot)
+        lay.addWidget(self.title, 1)
+        lay.addWidget(self.state)
+        self.set_state("stopped")
+
+    def set_state(self, s: str):
+        text, color = {"stopped": ("未启动", "#64748b"), "running": ("运行中", "#22c55e"), "finished": ("已结束", "#38bdf8"), "error": ("异常", "#ef4444")}.get(s, (s, "#64748b"))
+        self.state.setText(text)
+        self.dot.setStyleSheet(f"background:{color};border-radius:6px;")
+
+
+class CameraPanel(QFrame):
+    def __init__(self, title: str):
+        super().__init__()
+        self.setObjectName("CameraPanel")
+        self.last = 0.0
+        self.title = QLabel(title)
+        self.title.setObjectName("SectionTitle")
+        self.view = QLabel("等待图像...")
+        self.view.setAlignment(Qt.AlignCenter)
+        self.view.setMinimumSize(320, 210)
+        self.view.setStyleSheet("background:#020617;border-radius:14px;color:#94a3b8;")
+        self.fps = QLabel("FPS: --")
+        self.fps.setObjectName("MutedText")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.addWidget(self.title)
+        lay.addWidget(self.view, 1)
+        lay.addWidget(self.fps)
+
+    def update_image(self, rgb):
+        now = time.time()
+        if self.last > 0:
+            self.fps.setText(f"FPS: {1.0 / max(1e-3, now - self.last):.1f}")
+        self.last = now
+        qimg = qimage_from_rgb(rgb)
+        if not qimg.isNull():
+            self.view.setPixmap(QPixmap.fromImage(qimg.scaled(self.view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)))
+
+
+class BPiMainWindow(QMainWindow):
+    apply_topics_signal = pyqtSignal(dict)
+    publish_initial_pose_signal = pyqtSignal(float, float, float)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("BPi - BottlePick AI")
+        self.resize(1500, 920)
+        self.commands = dict(DEFAULT_COMMANDS)
+        self.topics = dict(DEFAULT_TOPICS)
+        self.processes: Dict[str, ManagedProcess] = {}
+        self.sequence_steps = []
+        self.sequence_idx = 0
+        self.build_ui()
+        self.apply_style()
+        self.init_ros()
+        self.init_processes()
+        self.seq_timer = QTimer(self)
+        self.seq_timer.timeout.connect(self.sequence_tick)
+
+    def build_ui(self):
+        root_widget = QWidget()
+        root = QVBoxLayout(root_widget)
+        root.setContentsMargins(14, 14, 14, 14)
+        header = QFrame()
+        header.setObjectName("Header")
+        h = QHBoxLayout(header)
+        title_box = QVBoxLayout()
+        title = QLabel("BPi")
+        title.setObjectName("AppTitle")
+        subtitle = QLabel("BottlePick AI · Robomaster ROS2 Autonomous Recycling Console")
+        subtitle.setObjectName("MutedText")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        self.ros_status = QLabel("ROS: 初始化中")
+        self.ros_status.setObjectName("Badge")
+        self.tof_status = QLabel("ToF: -- mm")
+        self.tof_status.setObjectName("Badge")
+        h.addLayout(title_box, 1)
+        h.addWidget(self.ros_status)
+        h.addWidget(self.tof_status)
+        root.addWidget(header)
+
+        splitter = QSplitter(Qt.Horizontal)
+        root.addWidget(splitter, 1)
+        splitter.addWidget(self.left_panel())
+        splitter.addWidget(self.center_panel())
+        splitter.addWidget(self.right_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([365, 760, 400])
+        self.setCentralWidget(root_widget)
+
+    def left_panel(self):
+        p = QFrame()
+        p.setObjectName("Panel")
+        lay = QVBoxLayout(p)
+        lay.setContentsMargins(12, 12, 12, 12)
+        s = QLabel("任务控制")
+        s.setObjectName("SectionTitle")
+        lay.addWidget(s)
+        grid = QGridLayout()
+        btn_base = QPushButton("一键启动基础系统")
+        btn_base.clicked.connect(self.start_base)
+        btn_algo = QPushButton("启动 BPi 算法/规划")
+        btn_algo.clicked.connect(lambda: self.start_process("bottlepick"))
+        btn_g = QPushButton("开始任务  G")
+        btn_g.setObjectName("PrimaryButton")
+        btn_g.clicked.connect(self.send_g)
+        btn_stop = QPushButton("停止全部")
+        btn_stop.setObjectName("DangerButton")
+        btn_stop.clicked.connect(self.stop_all)
+        grid.addWidget(btn_base, 0, 0, 1, 2)
+        grid.addWidget(btn_algo, 1, 0, 1, 2)
+        grid.addWidget(btn_g, 2, 0)
+        grid.addWidget(btn_stop, 2, 1)
+        lay.addLayout(grid)
+        row = QHBoxLayout()
+        self.pose_btn = QPushButton("2D 标定模式")
+        self.pose_btn.setCheckable(True)
+        self.pose_btn.clicked.connect(self.toggle_pose)
+        fit_btn = QPushButton("地图居中")
+        fit_btn.clicked.connect(self.map_view_fit)
+        row.addWidget(self.pose_btn)
+        row.addWidget(fit_btn)
+        lay.addLayout(row)
+
+        # V2：手动标定备用输入。即使地图鼠标拖拽不方便，也能直接发布 /initialpose。
+        pose_group = QGroupBox("手动 2D 标定")
+        pose_form = QFormLayout(pose_group)
+        self.manual_pose_x = QLineEdit("0.0")
+        self.manual_pose_y = QLineEdit("0.0")
+        self.manual_pose_yaw = QLineEdit("0.0")
+        pose_form.addRow("x / m", self.manual_pose_x)
+        pose_form.addRow("y / m", self.manual_pose_y)
+        pose_form.addRow("yaw / rad", self.manual_pose_yaw)
+        publish_pose_btn = QPushButton("发布 /initialpose")
+        publish_pose_btn.clicked.connect(self.publish_manual_pose)
+        pose_form.addRow(publish_pose_btn)
+        lay.addWidget(pose_group)
+
+        rviz_btn = QPushButton("打开 RViz（备用）")
+        rviz_btn.clicked.connect(lambda: self.start_process("rviz"))
+        lay.addWidget(rviz_btn)
+        s2 = QLabel("模块状态")
+        s2.setObjectName("SectionTitle")
+        lay.addWidget(s2)
+        self.cards = {}
+        for k, t in [("chassis", "底盘/机械臂/ToF"), ("lidar", "激光雷达"), ("external_camera", "外置摄像头"), ("nav2", "Nav2"), ("rviz", "RViz"), ("bottlepick", "BPi 主程序")]:
+            c = StatusCard(t)
+            self.cards[k] = c
+            lay.addWidget(c)
+        topics = QGroupBox("Topic 设置")
+        form = QFormLayout(topics)
+        self.topic_edits = {}
+        for k, v in self.topics.items():
+            e = QLineEdit(v)
+            self.topic_edits[k] = e
+            form.addRow(k, e)
+        b = QPushButton("应用 Topic")
+        b.clicked.connect(self.apply_topics)
+        form.addRow(b)
+        lay.addWidget(topics)
+        cmd_group = QGroupBox("命令设置")
+        cmd_lay = QVBoxLayout(cmd_group)
+        self.workdir_edit = QLineEdit(DEFAULT_WORKDIR)
+        cmd_lay.addWidget(QLabel("工作目录（python3 脚本所在目录）"))
+        cmd_lay.addWidget(self.workdir_edit)
+        self.cmd_edits = {}
+        for k, cmd in self.commands.items():
+            lab = QLabel(k)
+            lab.setObjectName("MutedText")
+            e = QPlainTextEdit(cmd)
+            e.setFixedHeight(58 if k != "bottlepick" else 110)
+            self.cmd_edits[k] = e
+            rr = QHBoxLayout()
+            st = QPushButton("启动")
+            st.clicked.connect(lambda _, kk=k: self.start_process(kk))
+            sp = QPushButton("停止")
+            sp.clicked.connect(lambda _, kk=k: self.stop_process(kk))
+            rr.addWidget(st)
+            rr.addWidget(sp)
+            cmd_lay.addWidget(lab)
+            cmd_lay.addWidget(e)
+            cmd_lay.addLayout(rr)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(cmd_group)
+        lay.addWidget(sc, 1)
+        return p
+
+    def center_panel(self):
+        p = QFrame()
+        p.setObjectName("Panel")
+        lay = QVBoxLayout(p)
+        top = QHBoxLayout()
+        t = QLabel("地图 / 标定 / 路径 / 轨迹")
+        t.setObjectName("SectionTitle")
+        top.addWidget(t, 1)
+        self.chk_cov = QCheckBox("覆盖路径")
+        self.chk_cov.setChecked(True)
+        self.chk_nav = QCheckBox("Nav2路径")
+        self.chk_nav.setChecked(True)
+        self.chk_traj = QCheckBox("实际轨迹")
+        self.chk_traj.setChecked(True)
+        self.chk_cov.stateChanged.connect(lambda v: self.toggle_layer("cov", v))
+        self.chk_nav.stateChanged.connect(lambda v: self.toggle_layer("nav", v))
+        self.chk_traj.stateChanged.connect(lambda v: self.toggle_layer("traj", v))
+        top.addWidget(self.chk_cov)
+        top.addWidget(self.chk_nav)
+        top.addWidget(self.chk_traj)
+        lay.addLayout(top)
+        self.map_view = MapView()
+        self.map_view.request_initial_pose.connect(self.publish_initial_pose_signal)
+        self.map_view.request_initial_pose.connect(self.on_map_pose_selected)
+        lay.addWidget(self.map_view, 1)
+        self.pose_info = QLabel("位姿：--")
+        self.pose_info.setObjectName("MutedText")
+        lay.addWidget(self.pose_info)
+        return p
+
+    def right_panel(self):
+        p = QFrame()
+        p.setObjectName("Panel")
+        lay = QVBoxLayout(p)
+        self.internal_cam = CameraPanel("内置摄像头 · 夹取识别")
+        self.external_cam = CameraPanel("外置摄像头 · 竖瓶识别")
+        lay.addWidget(self.internal_cam, 1)
+        lay.addWidget(self.external_cam, 1)
+        tabs = QTabWidget()
+        self.all_log = QTextEdit()
+        self.all_log.setReadOnly(True)
+        self.bpi_log = QTextEdit()
+        self.bpi_log.setReadOnly(True)
+        tabs.addTab(self.all_log, "全部日志")
+        tabs.addTab(self.bpi_log, "BPi日志")
+        lay.addWidget(tabs, 1)
+        return p
+
+    def init_ros(self):
+        self.ros_thread = QThread()
+        self.ros_worker = RosWorker(self.topics)
+        self.ros_worker.moveToThread(self.ros_thread)
+        self.ros_thread.started.connect(self.ros_worker.run)
+        self.ros_worker.map_signal.connect(self.map_view.set_map)
+        self.ros_worker.pose_signal.connect(self.on_pose)
+        self.ros_worker.coverage_path_signal.connect(self.map_view.set_coverage_path)
+        self.ros_worker.nav_path_signal.connect(self.map_view.set_nav_path)
+        self.ros_worker.image_signal.connect(self.on_image)
+        self.ros_worker.tof_signal.connect(lambda mm: self.tof_status.setText(f"ToF: {mm:.0f} mm"))
+        self.ros_worker.status_signal.connect(lambda s: self.ros_status.setText(f"ROS: {s}"))
+        self.ros_worker.error_signal.connect(self.on_ros_error)
+        self.apply_topics_signal.connect(self.ros_worker.apply_topics)
+        self.publish_initial_pose_signal.connect(self.ros_worker.publish_initial_pose)
+        self.ros_thread.start()
+
+    def init_processes(self):
+        for k, t in [("chassis", "底盘/机械臂/ToF"), ("lidar", "激光雷达"), ("external_camera", "外置摄像头"), ("nav2", "Nav2"), ("rviz", "RViz"), ("bottlepick", "BPi主程序")]:
+            mp = ManagedProcess(k, t, self.commands[k], self.workdir_edit.text().strip())
+            mp.log.connect(self.append_log)
+            mp.state.connect(self.process_state)
+            self.processes[k] = mp
+
+    def refresh_commands(self):
+        cwd = self.workdir_edit.text().strip() or DEFAULT_WORKDIR
+        for k, e in self.cmd_edits.items():
+            cmd = e.toPlainText().strip()
+            self.commands[k] = cmd
+            self.processes[k].command = cmd
+            self.processes[k].cwd = cwd
+
+    def start_base(self):
+        self.refresh_commands()
+        self.sequence_steps = [("chassis", 0), ("lidar", 2500), ("external_camera", 2500), ("nav2", 3500)]
+        self.sequence_idx = 0
+        self.append_log("ui", "[UI] 按顺序启动：底盘 -> 雷达 -> 外置相机 -> Nav2。\n")
+        self.sequence_tick()
+
+    def sequence_tick(self):
+        if self.sequence_idx >= len(self.sequence_steps):
+            self.seq_timer.stop()
+            self.append_log("ui", "[UI] 基础系统命令已全部发送。等待 Nav2 激活后可在地图上 2D 标定。\n")
+            return
+        k, _ = self.sequence_steps[self.sequence_idx]
+        self.start_process(k)
+        self.sequence_idx += 1
+        if self.sequence_idx < len(self.sequence_steps):
+            self.seq_timer.start(self.sequence_steps[self.sequence_idx][1])
+        else:
+            self.seq_timer.start(500)
+
+    def start_process(self, k: str):
+        self.refresh_commands()
+        self.processes[k].start()
+
+    def stop_process(self, k: str):
+        self.processes[k].stop()
+
+    def stop_all(self):
+        # V2：停止基础系统启动序列，避免点了停止后定时器继续启动后续进程。
+        try:
+            self.seq_timer.stop()
+            self.sequence_steps = []
+            self.sequence_idx = 0
+        except Exception:
+            pass
+        self.append_log("ui", "[UI] 已发送停止全部请求，进程会依次收到 SIGINT/SIGTERM/SIGKILL。\n")
+        for k in ["bottlepick", "rviz", "nav2", "external_camera", "lidar", "chassis"]:
+            self.stop_process(k)
+
+    def send_g(self):
+        if not self.processes["bottlepick"].running():
+            QMessageBox.warning(self, "BPi 未启动", "请先启动 BPi 算法/规划，路线规划完成后再发送 G。")
+            return
+        self.processes["bottlepick"].send("G\n")
+        self.append_log("ui", "[UI] 已向 BPi 主程序发送 G。\n")
+
+    def apply_topics(self):
+        self.topics = {k: e.text().strip() for k, e in self.topic_edits.items()}
+        self.apply_topics_signal.emit(dict(self.topics))
+        self.append_log("ui", "[UI] 已应用 Topic 设置。\n")
+
+    def map_view_fit(self):
+        self.map_view.fit_to_view()
+
+    def toggle_pose(self, checked: bool):
+        if checked and getattr(self.map_view, "map_info", None) is None:
+            QMessageBox.information(self, "等待地图", "当前 UI 还没有收到 /map。可以先等 Nav2/map_server 启动完成，或者用左侧手动 2D 标定发布 /initialpose。")
+        self.map_view.set_pose_mode(checked)
+        self.append_log("ui", "[UI] 2D 标定模式开启：在地图上按下并拖动，松开发送 /initialpose。\n" if checked else "[UI] 2D 标定模式关闭。\n")
+
+    def publish_manual_pose(self):
+        try:
+            x = float(self.manual_pose_x.text().strip())
+            y = float(self.manual_pose_y.text().strip())
+            yaw = float(self.manual_pose_yaw.text().strip())
+        except Exception:
+            QMessageBox.warning(self, "输入错误", "x、y、yaw 必须是数字。yaw 单位是 rad，常用范围 -3.1416 到 3.1416。")
+            return
+        self.publish_initial_pose_signal.emit(x, y, yaw)
+        self.append_log("ui", f"[UI] 手动发布 /initialpose：x={x:.2f}, y={y:.2f}, yaw={yaw:.2f} rad。\n")
+
+    def on_map_pose_selected(self, x: float, y: float, yaw: float):
+        # 地图拖拽标定完成后同步到手动输入框，并让按钮状态恢复。
+        try:
+            self.manual_pose_x.setText(f"{x:.3f}")
+            self.manual_pose_y.setText(f"{y:.3f}")
+            self.manual_pose_yaw.setText(f"{yaw:.3f}")
+            self.pose_btn.setChecked(False)
+        except Exception:
+            pass
+        self.append_log("ui", f"[UI] 地图拖拽发布 /initialpose：x={x:.2f}, y={y:.2f}, yaw={yaw:.2f} rad。\n")
+
+    def toggle_layer(self, layer, v):
+        on = v == Qt.Checked
+        if layer == "cov":
+            self.map_view.show_coverage = on
+        elif layer == "nav":
+            self.map_view.show_nav = on
+        else:
+            self.map_view.show_traj = on
+        self.map_view.update()
+
+    def append_log(self, key: str, text: str):
+        self.all_log.moveCursor(QTextCursor.End)
+        self.all_log.insertPlainText(text)
+        self.all_log.moveCursor(QTextCursor.End)
+        if key == "bottlepick" or "integrated_coverage_bottle_node" in text or "[DROP_TOF]" in text:
+            self.bpi_log.moveCursor(QTextCursor.End)
+            self.bpi_log.insertPlainText(text)
+            self.bpi_log.moveCursor(QTextCursor.End)
+
+    def process_state(self, k, state):
+        if k in self.cards:
+            self.cards[k].set_state(state)
+
+    def on_pose(self, pose):
+        self.map_view.set_pose(pose)
+        self.pose_info.setText(f"位姿：x={pose['x']:.2f} m, y={pose['y']:.2f} m, yaw={pose['yaw']:.2f} rad；轨迹点={len(pose.get('traj', []))}")
+
+    def on_image(self, name, rgb):
+        if name == "internal":
+            self.internal_cam.update_image(rgb)
+        else:
+            self.external_cam.update_image(rgb)
+
+    def on_ros_error(self, text):
+        self.ros_status.setText("ROS: 异常")
+        self.append_log("ui", f"[ROS ERROR] {text}\n")
+        QMessageBox.critical(self, "ROS 初始化失败", text)
+
+    def apply_style(self):
+        self.setStyleSheet("""
+        QMainWindow,QWidget{background:#070b16;color:#e5e7eb;font-family:'Microsoft YaHei','Noto Sans CJK SC',Arial;font-size:13px;}
+        QFrame#Header,QFrame#Panel{background:#0f172a;border:1px solid #1e293b;border-radius:18px;}
+        QFrame#StatusCard,QFrame#CameraPanel{background:#111827;border:1px solid #1f2937;border-radius:14px;}
+        QLabel#AppTitle{font-size:34px;font-weight:800;color:#38bdf8;}
+        QLabel#SectionTitle{font-size:16px;font-weight:700;color:#f8fafc;margin-top:4px;margin-bottom:4px;}
+        QLabel#MutedText{color:#94a3b8;}
+        QLabel#Badge{background:#111827;border:1px solid #334155;border-radius:12px;padding:7px 11px;color:#cbd5e1;}
+        QLabel#CardTitle{font-weight:600;color:#e5e7eb;}
+        QPushButton{background:#1e293b;border:1px solid #334155;border-radius:11px;padding:9px 12px;color:#e5e7eb;font-weight:600;}
+        QPushButton:hover{background:#334155;} QPushButton:checked{background:#2563eb;border-color:#60a5fa;}
+        QPushButton#PrimaryButton{background:#0284c7;border-color:#38bdf8;color:#f0f9ff;} QPushButton#DangerButton{background:#7f1d1d;border-color:#ef4444;}
+        QLineEdit,QPlainTextEdit,QTextEdit{background:#020617;border:1px solid #243244;border-radius:10px;padding:7px;color:#e5e7eb;selection-background-color:#2563eb;}
+        QGroupBox{border:1px solid #243244;border-radius:14px;margin-top:12px;padding:10px;color:#cbd5e1;font-weight:700;} QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;padding:0 8px;}
+        QTabWidget::pane{border:1px solid #243244;border-radius:12px;background:#020617;} QTabBar::tab{background:#111827;border:1px solid #243244;padding:8px 12px;border-top-left-radius:10px;border-top-right-radius:10px;} QTabBar::tab:selected{background:#1e293b;color:#38bdf8;}
+        QCheckBox{color:#cbd5e1;spacing:6px;}
+        """)
+
+    def closeEvent(self, event):
+        reply = QMessageBox.question(self, "退出 BPi", "是否同时停止由 BPi UI 启动的所有进程？", QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+        if reply == QMessageBox.Cancel:
+            event.ignore()
+            return
+        if reply == QMessageBox.Yes:
+            self.stop_all()
+        try:
+            self.ros_worker.stop()
+            self.ros_thread.quit()
+            self.ros_thread.wait(1500)
+        except Exception:
+            pass
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("BPi - BottlePick AI")
+    win = BPiMainWindow()
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()

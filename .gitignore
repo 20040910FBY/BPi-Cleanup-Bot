@@ -1,0 +1,31 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ROS2 build outputs
+build/
+install/
+log/
+
+# System files
+.DS_Store
+Thumbs.db
+*.swp
+
+# IDE files
+.vscode/
+.idea/
+
+# Runtime logs
+*.log
+
+# Temporary files
+tmp/
+temp/
+
+# ROS bag files
+*.db3
+*.mcap
+*.bag

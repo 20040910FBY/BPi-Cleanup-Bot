@@ -1,0 +1,2613 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+integrated_coverage_bottle_node_v18.py
+
+ROS2 Robomaster 集成节点：
+1) 生成全覆盖航点并用 Nav2 依次遍历；
+2) 遍历期间双相机持续检测瓶子；
+3) 覆盖航点做安全裁剪、障碍物旁稀疏过滤和投影，避免端点贴墙/贴障碍导致 Nav2 卡死；
+4) 外置相机只触发“竖瓶候选集合”，并用竖直框比例过滤，避免倒地瓶被外置相机抢先触发；
+5) 内置相机躺瓶加入“丢帧容忍/候选保持/短暂停车”，避免识别帧数 1、2 后被单帧丢失清零；
+6) 竖瓶撞倒后的目标按“普通躺瓶”重捕获和对准处理，并保留被撞倒类别上下文，避免 SEEK→ALIGN 后丢失；
+5) 检测到瓶子后取消当前 Nav2 目标，记录打断点；
+6) 执行 1.py 的竖瓶撞倒 / 躺瓶对准夹取逻辑；竖瓶对准加入平滑、偏置和 ToF 中值滤波；
+5) 夹住瓶子后导航到指定投放坐标，放下；
+6) 返回打断点，继续之前的覆盖航点；
+7) 按目标类别区分饮料瓶/易拉罐，并导航到不同投放点；
+8) 识别、锁定、对准和投放阶段打印目标具体类型与分类信息；
+9) 接入 I2C 语音播报模块，在确认锁定目标、抓取、分类投放、返回断点等关键阶段播报；
+10) 到达饮料瓶/易拉罐收纳盒投放点后，先将机械臂抬到可调安全高度，再伸入盒口开爪投放，投放后收回，避免运输途中抬臂遮挡激光雷达。
+
+注意：
+- 需要 Nav2 已经能接收 navigate_to_pose。
+- 需要 TF 中存在 map -> base_link（或按参数 robot_base_frame 修改）。
+- 饮料瓶投放点通过 dropoff_x/dropoff_y/dropoff_yaw 配置；易拉罐投放点通过 can_dropoff_x/can_dropoff_y/can_dropoff_yaw 配置。
+"""
+
+import math
+import time
+import sys
+import select
+from typing import Optional, Tuple
+from collections import deque
+
+import cv2
+import yaml
+import numpy as np
+
+import rclpy
+from rclpy.node import Node
+from rclpy.action import ActionClient
+from rclpy.duration import Duration
+from rclpy.time import Time
+
+from cv_bridge import CvBridge
+from sensor_msgs.msg import Image, Range
+from geometry_msgs.msg import Twist, PoseStamped
+from nav_msgs.msg import Path
+from nav2_msgs.action import NavigateToPose
+from robomaster_msgs.action import MoveArm, GripperControl
+
+import fields2cover as f2c
+from ultralytics import YOLO
+
+try:
+    import tf2_ros
+    from tf2_ros import TransformException
+except Exception:  # pragma: no cover
+    tf2_ros = None
+    TransformException = Exception
+
+try:
+    import smbus
+except Exception:  # pragma: no cover
+    smbus = None
+
+
+# =========================
+# 语音播报模块，来自 test.py 的 I2C 协议
+# =========================
+I2C_ADDR = 0x34
+ASR_RESULT_ADDR = 0x64
+ASR_SPEAK_ADDR = 0x6E
+ASR_CMDMAND = 0x00
+ASR_ANNOUNCER = 0xFF
+
+
+class ASRModule:
+    def __init__(self, address, bus=1):
+        if smbus is None:
+            raise RuntimeError('smbus 未安装或不可用，无法初始化语音播报模块')
+        self.bus = smbus.SMBus(bus)
+        self.address = address
+        self.send = [0, 0]
+
+    def wire_write_byte(self, val):
+        try:
+            self.bus.write_byte(self.address, val)
+            return True
+        except (IOError, OSError):
+            return False
+
+    def wire_write_data_array(self, reg, val, length):
+        try:
+            self.bus.write_i2c_block_data(self.address, reg, val[:length])
+            return True
+        except (IOError, OSError):
+            return False
+
+    def wire_read_data_array(self, reg, length):
+        try:
+            return self.bus.read_i2c_block_data(self.address, reg, length)
+        except (IOError, OSError):
+            return []
+
+    def rec_recognition(self):
+        result = self.wire_read_data_array(ASR_RESULT_ADDR, 1)
+        if result:
+            return result
+        return 0
+
+    def speak(self, cmd, id):
+        if cmd == ASR_ANNOUNCER or cmd == ASR_CMDMAND:
+            self.send[0] = cmd
+            self.send[1] = id
+            return self.wire_write_data_array(ASR_SPEAK_ADDR, self.send, 2)
+        return False
+
+
+# =========================
+# 基础控制器，来自 1.py
+# =========================
+class PID:
+    def __init__(self, kp, ki, kd, setpoint=0):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.setpoint = setpoint
+        self.prev_error, self.integral = 0, 0
+        self.last_time = time.time()
+
+    def reset(self):
+        self.prev_error, self.integral = 0, 0
+        self.last_time = time.time()
+
+    def compute(self, measurement):
+        now = time.time()
+        dt = max(now - self.last_time, 0.03)
+        error = self.setpoint - measurement
+        self.integral = max(-5, min(self.integral + error * dt, 5))
+        derivative = (error - self.prev_error) / dt
+        self.prev_error = error
+        self.last_time = now
+        return self.kp * error + self.ki * self.integral + self.kd * derivative
+
+
+class PIDController:
+    def __init__(self, kp, ki, kd, min_out, max_out):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.min_out, self.max_out = min_out, max_out
+        self.integral, self.prev_err = 0.0, 0.0
+        self.prev_time = time.time()
+
+    def reset(self):
+        self.integral, self.prev_err = 0.0, 0.0
+        self.prev_time = time.time()
+
+    def compute(self, err):
+        now = time.time()
+        dt = now - self.prev_time
+        dt = 0.03 if (dt <= 0.0 or dt > 0.5) else dt
+        p_out = self.kp * err
+        self.integral += err * dt
+        i_limit = self.max_out * 0.5
+        if self.ki > 0:
+            self.integral = max(-i_limit / self.ki, min(i_limit / self.ki, self.integral))
+        i_out = self.ki * self.integral
+        d_out = self.kd * ((err - self.prev_err) / dt)
+        out = p_out + i_out + d_out
+        self.prev_err = err
+        self.prev_time = now
+
+        if abs(err) < 1e-2:
+            return 0.0
+        abs_out = abs(out)
+        if abs_out < self.min_out:
+            out = self.min_out if out > 0 else -self.min_out
+        elif abs_out > self.max_out:
+            out = self.max_out if out > 0 else -self.max_out
+        return out
+
+
+def get_bottle_angle_and_draw(img, x1, y1, x2, y2):
+    h, w = img.shape[:2]
+    x1_c, y1_c = max(0, x1 - 5), max(0, y1 - 5)
+    x2_c, y2_c = min(w, x2 + 5), min(h, y2 + 5)
+    roi = img[y1_c:y2_c, x1_c:x2_c]
+    if roi.size == 0:
+        return 0
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    y_coords, x_coords = np.nonzero(edges)
+
+    if len(x_coords) < 20:
+        return 0
+
+    pts = np.empty((len(x_coords), 2), dtype=np.float64)
+    pts[:, 0], pts[:, 1] = x_coords, y_coords
+    mean, eigenvectors, _ = cv2.PCACompute2(pts, np.empty((0)))
+    dx, dy = eigenvectors[0, 0], eigenvectors[0, 1]
+
+    center_x, center_y = int(mean[0, 0] + x1_c), int(mean[0, 1] + y1_c)
+    cv2.line(
+        img,
+        (center_x, center_y),
+        (int(center_x + dx * 60), int(center_y + dy * 60)),
+        (255, 0, 255),
+        3,
+    )
+
+    angle = math.degrees(math.atan2(dx, dy))
+    if angle > 90:
+        angle -= 180
+    elif angle < -90:
+        angle += 180
+    return -angle
+
+
+def yaw_to_quat(yaw: float) -> Tuple[float, float]:
+    return math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+
+
+# =========================
+# 总任务状态
+# =========================
+TASK_IDLE = "IDLE"                         # 只预览，等待 G
+TASK_COVERAGE_NAV = "COVERAGE_NAV"         # 正在全覆盖导航，视觉只负责发现目标
+TASK_INTERRUPTING = "INTERRUPTING"         # 已发现瓶子，正在取消 Nav2 目标
+TASK_SEEK_LYING = "SEEK_LYING"             # 竖瓶撞倒后，用内置相机找躺瓶
+TASK_ALIGN_GRAB = "ALIGN_GRAB"             # 躺瓶对准
+TASK_GRABBING = "GRABBING"                 # 机械臂夹取动作序列
+TASK_ALIGN_COLLAPSE = "ALIGN_COLLAPSE"     # 竖瓶撞击前对准
+TASK_COLLAPSING = "COLLAPSING"             # 撞倒动作序列
+TASK_NAV_TO_DROPOFF = "NAV_TO_DROPOFF"     # 夹住后去投放点
+TASK_DROPPING = "DROPPING"                 # 投放动作序列
+TASK_RETURN_BREAKPOINT = "RETURN_BREAKPOINT"  # 回打断点
+TASK_DONE = "DONE"
+
+NAV_MODE_COVERAGE = "coverage"
+NAV_MODE_DROPOFF = "dropoff"
+NAV_MODE_RETURN = "return"
+
+
+class IntegratedCoverageBottleNode(Node):
+    def __init__(self):
+        super().__init__('integrated_coverage_bottle_node')
+
+        # ---------- 参数 ----------
+        self.declare_parameter('map_yaml', 'my_map_scn.yaml')
+        self.declare_parameter('map_pgm', 'my_map_fixed3.pgm')
+        self.declare_parameter('model_collapse_path', './best.pt')
+        self.declare_parameter('model_grab_path', './best_ping.pt')
+        # 饮料瓶投放点：原来的投放点
+        self.declare_parameter('dropoff_x', 0.0)
+        self.declare_parameter('dropoff_y', 0.0)
+        self.declare_parameter('dropoff_yaw', 0.0)
+        # 易拉罐投放点：新增的分类投放点
+        self.declare_parameter('can_dropoff_x', 7.55)
+        self.declare_parameter('can_dropoff_y', -1.6)
+        self.declare_parameter('can_dropoff_yaw', 0.0)
+        self.declare_parameter('robot_base_frame', 'base_link')
+        self.declare_parameter('map_frame', 'map')
+        self.declare_parameter('start_requires_g', True)
+        self.declare_parameter('show_debug_image', True)
+        self.declare_parameter('draw_all_grab_detections', True)
+        self.declare_parameter('detection_log_interval_sec', 0.8)
+        # 语音播报参数：默认使用 test.py 中的 I2C 地址和 bus=7。
+        self.declare_parameter('voice_enabled', True)
+        self.declare_parameter('voice_i2c_bus', 7)
+        self.declare_parameter('voice_i2c_address', I2C_ADDR)
+        self.declare_parameter('voice_startup_init', True)
+        # test.py 中开启播报和设置音量之间用了 0.5s 延时；集成节点也必须给模块足够反应时间，
+        # 否则 I2C 写入虽然返回成功，但模块可能没有真正进入播报状态。
+        self.declare_parameter('voice_init_delay_sec', 0.5)
+        self.declare_parameter('voice_volume_cmd', 0x07)  # 0x07 中等音量；0x06 通常为最大音量
+        self.declare_parameter('voice_speech_gap_sec', 2.4)
+        self.declare_parameter('voice_repeat_cooldown_sec', 6.0)
+        self.declare_parameter('voice_queue_max_len', 30)
+        # 启动时直接播报一次“已确定导航路线”，用于确认 integrated 节点和 I2C 模块真的打通。
+        self.declare_parameter('voice_self_test_on_start', True)
+        # 打印每条入队语音，方便判断是“没有触发播报”还是“I2C 写了但模块没响”。
+        self.declare_parameter('voice_log_enqueue', True)
+        # 发现阶段的防误检参数：只在覆盖导航/撞倒后寻找阶段使用；正式跟踪对准阶段不延迟。
+        self.declare_parameter('discovery_confirm_frames', 4)
+        self.declare_parameter('min_detection_conf', 0.45)
+        self.declare_parameter('min_box_area_ratio', 0.001)
+        self.declare_parameter('discovery_stable_px', 90.0)
+        self.declare_parameter('trigger_cooldown_sec', 1.5)
+        # v6：内置相机躺瓶比竖瓶更容易受地面纹理/障碍物误检影响，因此单独给躺瓶更严格的发现参数。
+        # 这些只影响“覆盖导航时是否打断”和“撞倒后寻找躺瓶”，不影响已经锁定后的机械臂动作。
+        self.declare_parameter('lying_discovery_confirm_frames', 2)
+        self.declare_parameter('lying_min_detection_conf', 0.35)
+        self.declare_parameter('lying_min_box_area_ratio', 0.0008)
+        self.declare_parameter('lying_max_box_area_ratio', 0.35)
+        self.declare_parameter('lying_min_elongation_ratio', 1.00)
+        self.declare_parameter('lying_stable_px', 120.0)
+        self.declare_parameter('lying_center_x_margin_ratio', 0.75)
+        self.declare_parameter('lying_min_center_y_ratio', 0.08)
+        # v11：躺瓶检测经常会隔帧丢失。不要因为丢 1~3 帧就把 1/2、2/2 的确认进度清零。
+        self.declare_parameter('lying_confirm_miss_tolerance_frames', 3)
+        self.declare_parameter('lying_reacquire_px', 170.0)
+        self.declare_parameter('lying_class_agnostic_confirmation', True)
+        # 如果某些类别只想按躺瓶处理，例如 asamu，可放入这个集合；它们会跳过一部分过严的形状过滤。
+        self.declare_parameter('force_lying_classes', ['asamu',"mozhua","xuebi-metal","kele-metal"])
+        self.declare_parameter('force_lying_min_detection_conf', 0.25)
+        self.declare_parameter('force_lying_min_box_area_ratio', 0.0003)
+        self.declare_parameter('force_lying_min_elongation_ratio', 1.0)
+        self.declare_parameter('force_lying_center_x_margin_ratio', 0.95)
+        self.declare_parameter('coverage_brake_on_lie_candidate', True)
+        self.declare_parameter('lie_candidate_brake_frames', 8)
+        # v8：撞倒后 SEEK_LYING 阶段已经知道前方大概率有倒瓶，必须比覆盖巡航时更容易锁定。
+        self.declare_parameter('lying_seek_confirm_frames', 1)
+        self.declare_parameter('lying_seek_min_detection_conf', 0.35)
+        self.declare_parameter('lying_seek_min_box_area_ratio', 0.0005)
+        self.declare_parameter('lying_seek_min_elongation_ratio', 1.00)
+        self.declare_parameter('lying_seek_stable_px', 110.0)
+        self.declare_parameter('lying_seek_center_x_margin_ratio', 0.80)
+        self.declare_parameter('lying_seek_min_center_y_ratio', 0.00)
+        # v12：竖瓶被撞倒后，不要用 1 帧 SEEK 直接锁死某个瞬时框；
+        # 让它走和“原本就躺着的瓶子”相同的候选保持/重捕获/对准逻辑。
+        # 同时把刚才被撞倒的类别临时视为 force_lying，降低被自身模型形状过滤误杀的概率。
+        self.declare_parameter('post_collapse_use_normal_lie_logic', True)
+        self.declare_parameter('post_collapse_force_expected_class', True)
+        self.declare_parameter('post_collapse_prefer_expected_class', True)
+        self.declare_parameter('post_collapse_reseek_on_align_lost', True)
+        self.declare_parameter('post_collapse_reseek_max_times', 3)
+        self.declare_parameter('post_collapse_reseek_delay_sec', 0.25)
+        # 已经进入躺瓶对准后，跟踪可以比发现阶段稍微放松，但仍要过滤明显噪声。
+        self.declare_parameter('track_min_detection_conf', 0.25)
+        self.declare_parameter('track_min_box_area_ratio', 0.0005)
+        self.declare_parameter('track_min_elongation_ratio', 1.00)
+        self.declare_parameter('grab_tracking_allow_any_grab_class', True)
+        self.declare_parameter('grab_tracking_max_dist_px', 240.0)
+        self.declare_parameter('grab_required_aligned_frames', 2)
+        self.declare_parameter('grab_aligned_miss_tolerance_frames', 6)
+        self.declare_parameter('grab_max_align_sec', 16.0)
+        self.declare_parameter('grab_rotate_only_when_near_center', True)
+        self.declare_parameter('grab_rotation_xy_gate_px', 65.0)
+        self.declare_parameter('grab_z_min_out', 0.8)
+        self.declare_parameter('grab_z_max_out', 12.0)
+        self.declare_parameter('tracking_lost_patience_frames', 55)
+        self.declare_parameter('failure_cooldown_sec', 6.0)
+        # 覆盖路径安全参数：Fields2Cover 生成的 swath 端点常常贴在边界上，
+        # 直接作为 Nav2 goal 容易落在膨胀层/墙边，导致局部规划器卡死。
+        self.declare_parameter('coverage_robot_width', 0.40)
+        self.declare_parameter('coverage_op_width', 0.35)
+        self.declare_parameter('coverage_endpoint_trim_m', 0.30)
+        self.declare_parameter('coverage_min_swath_length_m', 1.20)
+        self.declare_parameter('coverage_min_clearance_m', 0.30)
+        self.declare_parameter('coverage_cell_erosion_m', 0.25)
+        self.declare_parameter('coverage_safe_projection_radius_m', 0.80)
+        self.declare_parameter('coverage_use_safe_goal_projection', True)
+        self.declare_parameter('coverage_skip_unsafe_waypoints', True)
+        # v4：减少中间障碍物周围的碎片航线。
+        # 思路：把内部障碍物额外扩大一圈，并跳过贴近内部障碍物的短 swath 片段，
+        # 避免 Nav2 在障碍物边上反复绕圈。
+        self.declare_parameter('coverage_inner_obstacle_keepout_m', 0.45)
+        self.declare_parameter('coverage_skip_near_obstacle_fragments', True)
+        self.declare_parameter('coverage_near_obstacle_min_clearance_m', 0.50)
+        self.declare_parameter('coverage_near_obstacle_max_swath_length_m', 2.50)
+        self.declare_parameter('coverage_swath_sample_step_m', 0.10)
+        # v5：相机职责分离参数。
+        # 内置相机：负责识别“可夹取的倒地瓶/金属罐”等完整集合。
+        # 外置相机：只负责识别需要先撞倒的“竖瓶”子集合，并额外要求检测框偏竖直，
+        # 防止倒地瓶或可直接夹取目标被外置相机抢先打断覆盖导航。
+        self.declare_parameter('grab_classes', [
+            'asamu', 'kele-bottle', 'kele-metal', 'kuang',
+            'mozhua', 'tea', 'xuebi-bottle', 'xuebi-metal'
+        ])
+        # 分类集合：抓取完成后根据类别决定投放点
+        self.declare_parameter('bottle_classes', [
+            'asamu', 'kele-bottle', 'kuang', 'tea', 'xuebi-bottle'
+        ])
+        self.declare_parameter('can_classes', [
+            'kele-metal', 'mozhua', 'xuebi-metal'
+        ])
+        self.declare_parameter('vertical_classes', [
+            'kele-bottle', 'kuang', 'tea', 'xuebi-bottle'
+        ])
+        self.declare_parameter('tall_group', [
+            'kele-bottle', 'kuang', 'tea', 'xuebi-bottle'
+        ])
+        self.declare_parameter('vertical_min_aspect_ratio', 1.25)
+        self.declare_parameter('vertical_max_area_ratio', 0.70)
+        self.declare_parameter('enforce_vertical_classes_subset', True)
+        # v9：竖瓶对准和撞击重新调度。
+        # 1) 对准不再只用瞬时 bbox 中心，而是用平滑中心 + 可调 aim_x 偏置；
+        # 2) ToF 不再用单次读数，而是用最近若干帧中值，降低有时短、有时过冲的问题；
+        # 3) 取消 v8 过大的固定最小冲撞距离，改为 ToF 距离 + 推过瓶子的补偿，并加上下限/上限。
+        self.declare_parameter('collapse_aim_x_offset_px', 0.0)
+        self.declare_parameter('collapse_deadzone_x_px', 14.0)
+        self.declare_parameter('collapse_required_aligned_frames', 8)
+        self.declare_parameter('collapse_yaw_max_cmd', 25.0)
+        self.declare_parameter('collapse_smooth_alpha', 0.35)
+        self.declare_parameter('collapse_align_timeout_sec', 12.0)
+        self.declare_parameter('collapse_tracking_max_dist_px', 180.0)
+        self.declare_parameter('collapse_settle_before_impact_sec', 0.35)
+        self.declare_parameter('tof_filter_window', 7)
+        self.declare_parameter('tof_valid_min_mm', 80.0)
+        self.declare_parameter('tof_valid_max_mm', 1800.0)
+        self.declare_parameter('tof_default_mm', 300.0)
+        self.declare_parameter('collapse_impact_speed', 0.30)
+        self.declare_parameter('collapse_extra_distance_mm', 360.0)
+        self.declare_parameter('collapse_min_distance_m', 0.45)
+        self.declare_parameter('collapse_max_distance_m', 1.45)
+        self.declare_parameter('collapse_min_travel_time', 0.35)
+        self.declare_parameter('collapse_max_travel_time', 4.20)
+        # 收纳盒投放参数。当前方案：夹取后立即抬到收纳盒投放高度进行运输，
+        # 到达投放点后直接伸入收纳盒并开爪投放；投放后再收回低风险姿态。
+        self.declare_parameter('bin_drop_enabled', True)
+        self.declare_parameter('bin_drop_arm_lift_x', 0.16)
+        self.declare_parameter('bin_drop_arm_extend_x', 0.21)
+        self.declare_parameter('bottle_bin_drop_arm_z', 0.14)
+        self.declare_parameter('can_bin_drop_arm_z', 0.14)
+        self.declare_parameter('bin_drop_arm_retract_x', 0.16)
+        self.declare_parameter('bin_drop_arm_retract_z', 0.10)
+        self.declare_parameter('bin_drop_lift_wait_sec', 1.0)
+        self.declare_parameter('bin_drop_extend_wait_sec', 1.2)
+        self.declare_parameter('bin_drop_open_wait_sec', 1.0)
+        self.declare_parameter('bin_drop_retract_wait_sec', 1.0)
+
+        self.map_yaml = self.get_parameter('map_yaml').get_parameter_value().string_value
+        self.map_pgm = self.get_parameter('map_pgm').get_parameter_value().string_value
+        self.dropoff_x = self.get_parameter('dropoff_x').get_parameter_value().double_value
+        self.dropoff_y = self.get_parameter('dropoff_y').get_parameter_value().double_value
+        self.dropoff_yaw = self.get_parameter('dropoff_yaw').get_parameter_value().double_value
+        self.can_dropoff_x = self.get_parameter('can_dropoff_x').get_parameter_value().double_value
+        self.can_dropoff_y = self.get_parameter('can_dropoff_y').get_parameter_value().double_value
+        self.can_dropoff_yaw = self.get_parameter('can_dropoff_yaw').get_parameter_value().double_value
+        self.robot_base_frame = self.get_parameter('robot_base_frame').get_parameter_value().string_value
+        self.map_frame = self.get_parameter('map_frame').get_parameter_value().string_value
+        self.start_requires_g = self.get_parameter('start_requires_g').get_parameter_value().bool_value
+        self.show_debug_image = self.get_parameter('show_debug_image').get_parameter_value().bool_value
+        self.draw_all_grab_detections = self.get_parameter('draw_all_grab_detections').get_parameter_value().bool_value
+        self.detection_log_interval_sec = max(0.0, self.get_parameter('detection_log_interval_sec').get_parameter_value().double_value)
+        self.voice_enabled = self.get_parameter('voice_enabled').get_parameter_value().bool_value
+        self.voice_i2c_bus = self.get_parameter('voice_i2c_bus').get_parameter_value().integer_value
+        self.voice_i2c_address = self.get_parameter('voice_i2c_address').get_parameter_value().integer_value
+        self.voice_startup_init = self.get_parameter('voice_startup_init').get_parameter_value().bool_value
+        self.voice_init_delay_sec = max(0.0, self.get_parameter('voice_init_delay_sec').get_parameter_value().double_value)
+        self.voice_volume_cmd = self.get_parameter('voice_volume_cmd').get_parameter_value().integer_value
+        self.voice_speech_gap_sec = max(0.1, self.get_parameter('voice_speech_gap_sec').get_parameter_value().double_value)
+        self.voice_repeat_cooldown_sec = max(0.0, self.get_parameter('voice_repeat_cooldown_sec').get_parameter_value().double_value)
+        self.voice_queue_max_len = max(1, self.get_parameter('voice_queue_max_len').get_parameter_value().integer_value)
+        self.voice_self_test_on_start = self.get_parameter('voice_self_test_on_start').get_parameter_value().bool_value
+        self.voice_log_enqueue = self.get_parameter('voice_log_enqueue').get_parameter_value().bool_value
+        self.discovery_confirm_frames = max(1, self.get_parameter('discovery_confirm_frames').get_parameter_value().integer_value)
+        self.min_detection_conf = self.get_parameter('min_detection_conf').get_parameter_value().double_value
+        self.min_box_area_ratio = self.get_parameter('min_box_area_ratio').get_parameter_value().double_value
+        self.discovery_stable_px = self.get_parameter('discovery_stable_px').get_parameter_value().double_value
+        self.trigger_cooldown_sec = self.get_parameter('trigger_cooldown_sec').get_parameter_value().double_value
+        self.lying_discovery_confirm_frames = max(1, self.get_parameter('lying_discovery_confirm_frames').get_parameter_value().integer_value)
+        self.lying_min_detection_conf = self.get_parameter('lying_min_detection_conf').get_parameter_value().double_value
+        self.lying_min_box_area_ratio = max(0.0, self.get_parameter('lying_min_box_area_ratio').get_parameter_value().double_value)
+        self.lying_max_box_area_ratio = max(0.0, self.get_parameter('lying_max_box_area_ratio').get_parameter_value().double_value)
+        self.lying_min_elongation_ratio = max(1.0, self.get_parameter('lying_min_elongation_ratio').get_parameter_value().double_value)
+        self.lying_stable_px = self.get_parameter('lying_stable_px').get_parameter_value().double_value
+        self.lying_center_x_margin_ratio = max(0.0, min(1.0, self.get_parameter('lying_center_x_margin_ratio').get_parameter_value().double_value))
+        self.lying_min_center_y_ratio = max(0.0, min(1.0, self.get_parameter('lying_min_center_y_ratio').get_parameter_value().double_value))
+        self.lying_confirm_miss_tolerance_frames = max(0, self.get_parameter('lying_confirm_miss_tolerance_frames').get_parameter_value().integer_value)
+        self.lying_reacquire_px = max(self.lying_stable_px, self.get_parameter('lying_reacquire_px').get_parameter_value().double_value)
+        self.lying_class_agnostic_confirmation = self.get_parameter('lying_class_agnostic_confirmation').get_parameter_value().bool_value
+        self.FORCE_LYING_CLASSES = self.get_string_set_param('force_lying_classes')
+        self.force_lying_min_detection_conf = self.get_parameter('force_lying_min_detection_conf').get_parameter_value().double_value
+        self.force_lying_min_box_area_ratio = max(0.0, self.get_parameter('force_lying_min_box_area_ratio').get_parameter_value().double_value)
+        self.force_lying_min_elongation_ratio = max(1.0, self.get_parameter('force_lying_min_elongation_ratio').get_parameter_value().double_value)
+        self.force_lying_center_x_margin_ratio = max(0.0, min(1.0, self.get_parameter('force_lying_center_x_margin_ratio').get_parameter_value().double_value))
+        self.coverage_brake_on_lie_candidate = self.get_parameter('coverage_brake_on_lie_candidate').get_parameter_value().bool_value
+        self.lie_candidate_brake_frames = max(0, self.get_parameter('lie_candidate_brake_frames').get_parameter_value().integer_value)
+        self.lying_seek_confirm_frames = max(1, self.get_parameter('lying_seek_confirm_frames').get_parameter_value().integer_value)
+        self.lying_seek_min_detection_conf = self.get_parameter('lying_seek_min_detection_conf').get_parameter_value().double_value
+        self.lying_seek_min_box_area_ratio = max(0.0, self.get_parameter('lying_seek_min_box_area_ratio').get_parameter_value().double_value)
+        self.lying_seek_min_elongation_ratio = max(1.0, self.get_parameter('lying_seek_min_elongation_ratio').get_parameter_value().double_value)
+        self.lying_seek_stable_px = self.get_parameter('lying_seek_stable_px').get_parameter_value().double_value
+        self.lying_seek_center_x_margin_ratio = max(0.0, min(1.0, self.get_parameter('lying_seek_center_x_margin_ratio').get_parameter_value().double_value))
+        self.lying_seek_min_center_y_ratio = max(0.0, min(1.0, self.get_parameter('lying_seek_min_center_y_ratio').get_parameter_value().double_value))
+        self.post_collapse_use_normal_lie_logic = self.get_parameter('post_collapse_use_normal_lie_logic').get_parameter_value().bool_value
+        self.post_collapse_force_expected_class = self.get_parameter('post_collapse_force_expected_class').get_parameter_value().bool_value
+        self.post_collapse_prefer_expected_class = self.get_parameter('post_collapse_prefer_expected_class').get_parameter_value().bool_value
+        self.post_collapse_reseek_on_align_lost = self.get_parameter('post_collapse_reseek_on_align_lost').get_parameter_value().bool_value
+        self.post_collapse_reseek_max_times = max(0, self.get_parameter('post_collapse_reseek_max_times').get_parameter_value().integer_value)
+        self.post_collapse_reseek_delay_sec = max(0.0, self.get_parameter('post_collapse_reseek_delay_sec').get_parameter_value().double_value)
+        self.track_min_detection_conf = self.get_parameter('track_min_detection_conf').get_parameter_value().double_value
+        self.track_min_box_area_ratio = max(0.0, self.get_parameter('track_min_box_area_ratio').get_parameter_value().double_value)
+        self.track_min_elongation_ratio = max(1.0, self.get_parameter('track_min_elongation_ratio').get_parameter_value().double_value)
+        self.grab_tracking_allow_any_grab_class = self.get_parameter('grab_tracking_allow_any_grab_class').get_parameter_value().bool_value
+        self.grab_tracking_max_dist_px = max(20.0, self.get_parameter('grab_tracking_max_dist_px').get_parameter_value().double_value)
+        self.grab_required_aligned_frames = max(1, self.get_parameter('grab_required_aligned_frames').get_parameter_value().integer_value)
+        self.grab_aligned_miss_tolerance_frames = max(0, self.get_parameter('grab_aligned_miss_tolerance_frames').get_parameter_value().integer_value)
+        self.grab_max_align_sec = max(1.0, self.get_parameter('grab_max_align_sec').get_parameter_value().double_value)
+        self.grab_rotate_only_when_near_center = self.get_parameter('grab_rotate_only_when_near_center').get_parameter_value().bool_value
+        self.grab_rotation_xy_gate_px = max(0.0, self.get_parameter('grab_rotation_xy_gate_px').get_parameter_value().double_value)
+        self.grab_z_min_out = max(0.0, self.get_parameter('grab_z_min_out').get_parameter_value().double_value)
+        self.grab_z_max_out = max(self.grab_z_min_out, self.get_parameter('grab_z_max_out').get_parameter_value().double_value)
+        self.tracking_lost_patience_frames = max(1, self.get_parameter('tracking_lost_patience_frames').get_parameter_value().integer_value)
+        self.failure_cooldown_sec = max(self.trigger_cooldown_sec, self.get_parameter('failure_cooldown_sec').get_parameter_value().double_value)
+        self.coverage_robot_width = self.get_parameter('coverage_robot_width').get_parameter_value().double_value
+        self.coverage_op_width = self.get_parameter('coverage_op_width').get_parameter_value().double_value
+        self.coverage_endpoint_trim_m = max(0.0, self.get_parameter('coverage_endpoint_trim_m').get_parameter_value().double_value)
+        self.coverage_min_swath_length_m = max(0.0, self.get_parameter('coverage_min_swath_length_m').get_parameter_value().double_value)
+        self.coverage_min_clearance_m = max(0.0, self.get_parameter('coverage_min_clearance_m').get_parameter_value().double_value)
+        self.coverage_cell_erosion_m = max(0.0, self.get_parameter('coverage_cell_erosion_m').get_parameter_value().double_value)
+        self.coverage_safe_projection_radius_m = max(0.0, self.get_parameter('coverage_safe_projection_radius_m').get_parameter_value().double_value)
+        self.coverage_use_safe_goal_projection = self.get_parameter('coverage_use_safe_goal_projection').get_parameter_value().bool_value
+        self.coverage_skip_unsafe_waypoints = self.get_parameter('coverage_skip_unsafe_waypoints').get_parameter_value().bool_value
+        self.coverage_inner_obstacle_keepout_m = max(0.0, self.get_parameter('coverage_inner_obstacle_keepout_m').get_parameter_value().double_value)
+        self.coverage_skip_near_obstacle_fragments = self.get_parameter('coverage_skip_near_obstacle_fragments').get_parameter_value().bool_value
+        self.coverage_near_obstacle_min_clearance_m = max(0.0, self.get_parameter('coverage_near_obstacle_min_clearance_m').get_parameter_value().double_value)
+        self.coverage_near_obstacle_max_swath_length_m = max(0.0, self.get_parameter('coverage_near_obstacle_max_swath_length_m').get_parameter_value().double_value)
+        self.coverage_swath_sample_step_m = max(0.02, self.get_parameter('coverage_swath_sample_step_m').get_parameter_value().double_value)
+        self.GRAB_CLASSES = self.get_string_set_param('grab_classes')
+        self.VERTICAL_CLASSES = self.get_string_set_param('vertical_classes')
+        self.TALL_GROUP = self.get_string_set_param('tall_group')
+        self.BOTTLE_CLASSES = self.get_string_set_param('bottle_classes')
+        self.CAN_CLASSES = self.get_string_set_param('can_classes')
+        self.vertical_min_aspect_ratio = max(0.0, self.get_parameter('vertical_min_aspect_ratio').get_parameter_value().double_value)
+        self.vertical_max_area_ratio = max(0.0, self.get_parameter('vertical_max_area_ratio').get_parameter_value().double_value)
+        self.enforce_vertical_classes_subset = self.get_parameter('enforce_vertical_classes_subset').get_parameter_value().bool_value
+        self.collapse_aim_x_offset_px = self.get_parameter('collapse_aim_x_offset_px').get_parameter_value().double_value
+        self.DEADZONE_X_COLLAPSE = max(2.0, self.get_parameter('collapse_deadzone_x_px').get_parameter_value().double_value)
+        self.collapse_required_aligned_frames = max(1, self.get_parameter('collapse_required_aligned_frames').get_parameter_value().integer_value)
+        self.collapse_yaw_max_cmd = max(1.0, self.get_parameter('collapse_yaw_max_cmd').get_parameter_value().double_value)
+        self.collapse_smooth_alpha = max(0.05, min(1.0, self.get_parameter('collapse_smooth_alpha').get_parameter_value().double_value))
+        self.collapse_align_timeout_sec = max(2.0, self.get_parameter('collapse_align_timeout_sec').get_parameter_value().double_value)
+        self.collapse_tracking_max_dist_px = max(20.0, self.get_parameter('collapse_tracking_max_dist_px').get_parameter_value().double_value)
+        self.collapse_settle_before_impact_sec = max(0.01, self.get_parameter('collapse_settle_before_impact_sec').get_parameter_value().double_value)
+        self.tof_filter_window = max(1, self.get_parameter('tof_filter_window').get_parameter_value().integer_value)
+        self.tof_valid_min_mm = max(0.0, self.get_parameter('tof_valid_min_mm').get_parameter_value().double_value)
+        self.tof_valid_max_mm = max(self.tof_valid_min_mm + 1.0, self.get_parameter('tof_valid_max_mm').get_parameter_value().double_value)
+        self.tof_default_mm = max(self.tof_valid_min_mm, self.get_parameter('tof_default_mm').get_parameter_value().double_value)
+        self.collapse_impact_speed = max(0.05, self.get_parameter('collapse_impact_speed').get_parameter_value().double_value)
+        self.collapse_extra_distance_mm = self.get_parameter('collapse_extra_distance_mm').get_parameter_value().double_value
+        self.collapse_min_distance_m = max(0.0, self.get_parameter('collapse_min_distance_m').get_parameter_value().double_value)
+        self.collapse_max_distance_m = max(self.collapse_min_distance_m, self.get_parameter('collapse_max_distance_m').get_parameter_value().double_value)
+        self.collapse_min_travel_time = max(0.0, self.get_parameter('collapse_min_travel_time').get_parameter_value().double_value)
+        self.collapse_max_travel_time = max(self.collapse_min_travel_time, self.get_parameter('collapse_max_travel_time').get_parameter_value().double_value)
+        self.bin_drop_enabled = self.get_parameter('bin_drop_enabled').get_parameter_value().bool_value
+        self.bin_drop_arm_lift_x = self.get_parameter('bin_drop_arm_lift_x').get_parameter_value().double_value
+        self.bin_drop_arm_extend_x = self.get_parameter('bin_drop_arm_extend_x').get_parameter_value().double_value
+        self.bottle_bin_drop_arm_z = self.get_parameter('bottle_bin_drop_arm_z').get_parameter_value().double_value
+        self.can_bin_drop_arm_z = self.get_parameter('can_bin_drop_arm_z').get_parameter_value().double_value
+        self.bin_drop_arm_retract_x = self.get_parameter('bin_drop_arm_retract_x').get_parameter_value().double_value
+        self.bin_drop_arm_retract_z = self.get_parameter('bin_drop_arm_retract_z').get_parameter_value().double_value
+        self.bin_drop_lift_wait_sec = max(0.1, self.get_parameter('bin_drop_lift_wait_sec').get_parameter_value().double_value)
+        self.bin_drop_extend_wait_sec = max(0.1, self.get_parameter('bin_drop_extend_wait_sec').get_parameter_value().double_value)
+        self.bin_drop_open_wait_sec = max(0.1, self.get_parameter('bin_drop_open_wait_sec').get_parameter_value().double_value)
+        self.bin_drop_retract_wait_sec = max(0.1, self.get_parameter('bin_drop_retract_wait_sec').get_parameter_value().double_value)
+        if self.enforce_vertical_classes_subset:
+            before = set(self.VERTICAL_CLASSES)
+            self.VERTICAL_CLASSES = self.VERTICAL_CLASSES & self.GRAB_CLASSES
+            removed = before - self.VERTICAL_CLASSES
+            if removed:
+                self.get_logger().warn(
+                    f'vertical_classes 中有类别不在 grab_classes 中，已自动移除: {sorted(removed)}'
+                )
+
+        overlap_classes = self.BOTTLE_CLASSES & self.CAN_CLASSES
+        if overlap_classes:
+            self.get_logger().warn(
+                f'这些类别同时出现在 bottle_classes 和 can_classes 中，请检查分类配置: {sorted(overlap_classes)}'
+            )
+        unknown_category_classes = self.GRAB_CLASSES - self.BOTTLE_CLASSES - self.CAN_CLASSES
+        if unknown_category_classes:
+            self.get_logger().warn(
+                f'这些 grab_classes 没有分类，抓到后会默认送到饮料瓶投放点: {sorted(unknown_category_classes)}'
+            )
+        self.get_logger().info(
+            f'分类投放配置：饮料瓶={sorted(self.BOTTLE_CLASSES)} -> '
+            f'({self.dropoff_x:.2f}, {self.dropoff_y:.2f}, {self.dropoff_yaw:.2f})；'
+            f'易拉罐={sorted(self.CAN_CLASSES)} -> '
+            f'({self.can_dropoff_x:.2f}, {self.can_dropoff_y:.2f}, {self.can_dropoff_yaw:.2f})'
+        )
+        self.get_logger().info(
+            f'收纳盒投放配置：enabled={self.bin_drop_enabled}；'
+            f'夹取后立即抬高运输：饮料瓶盒高度 z={self.bottle_bin_drop_arm_z:.2f}m，易拉罐盒高度 z={self.can_bin_drop_arm_z:.2f}m；'
+            f'运输抬臂 x={self.bin_drop_arm_lift_x:.2f}，到投放点伸入 x={self.bin_drop_arm_extend_x:.2f}，'
+            f'投放后收回到 ({self.bin_drop_arm_retract_x:.2f}, {self.bin_drop_arm_retract_z:.2f})'
+        )
+
+        # YOLO 类别名 -> 中文目标名。语音播报和日志都会使用这个映射。
+        self.TARGET_DISPLAY_NAMES = {
+            'asamu': '阿萨姆奶茶',
+            'kele-bottle': '可口可乐',
+            'kele-metal': '崂山可乐',
+            'kuang': '崂山矿泉水',
+            'mozhua': '魔爪',
+            'tea': '东方树叶',
+            'xuebi-bottle': '瓶装雪碧',
+            'xuebi-metal': '罐装雪碧',
+        }
+
+        # 语音播报 ID，来自 test.py 的 announcements 列表。
+        self.VOICE_TARGET_IDS = {
+            'kele-metal': 0x01,     # 检测到崂山可乐
+            'tea': 0x02,            # 检测到东方树叶
+            'xuebi-metal': 0x03,    # 检测到罐装雪碧
+            'mozhua': 0x04,         # 检测到魔爪
+            'asamu': 0x05,          # 检测到阿萨姆奶茶
+            'kele-bottle': 0x06,    # 检测到可口可乐
+            'kuang': 0x07,          # 检测到崂山矿泉水
+            'xuebi-bottle': 0x08,   # 检测到瓶装雪碧
+        }
+        self.VOICE_EVENT_IDS = {
+            'go_bottle_area': 0x09,     # 正在前往塑料瓶回收区
+            'go_can_area': 0x0A,        # 正在前往易拉罐回收区
+            'start_cleaning': 0x0B,     # 开始清理
+            'end_cleaning': 0x0C,       # 结束清理
+            'go_start': 0x0D,           # 正在前往起始点
+            'return_breakpoint': 0x0E,  # 正在返回间断点
+            'route_ready': 0x0F,        # 已确定导航路线
+            'start_grab': 0x10,         # 发现前方物品，正在抓取
+            'too_far': 0x11,            # 发现前方物品，距离过远，无法抓取
+            'grab_done': 0x12,          # 抓取结束
+        }
+
+        # 地图安全投影缓存，在 get_clean_cell_from_map() 中初始化
+        self.map_resolution = None
+        self.map_origin = None
+        self.map_height = None
+        self.map_width = None
+        self.clearance_map_m = None
+        self.inner_obstacle_mask = None
+        self.inner_obstacle_clearance_m = None
+
+        # ---------- ROS 通信 ----------
+        self.bridge = CvBridge()
+        self.sub_internal_cam = self.create_subscription(Image, '/camera/image_color', self.internal_cam_cb, 1)
+        self.sub_external_cam = self.create_subscription(Image, '/external_cam/image', self.external_cam_cb, 1)
+        self.sub_tof = self.create_subscription(Range, '/range_0', self.tof_cb, 10)
+        self.pub_cmd_vel = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.path_pub = self.create_publisher(Path, 'coverage_preview_path', 10)
+
+        self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self.arm_client = ActionClient(self, MoveArm, '/move_arm')
+        self.gripper_client = ActionClient(self, GripperControl, '/gripper')
+
+        # TF：用于记录“被打断的位置”和返回该位置
+        self.tf_buffer = None
+        self.tf_listener = None
+        if tf2_ros is not None:
+            self.tf_buffer = tf2_ros.Buffer()
+            self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        else:
+            self.get_logger().warn('未能导入 tf2_ros，将无法用当前位置作为断点，只能退回到当前航点。')
+
+        # ---------- 视觉模型 ----------
+        model_collapse_path = self.get_parameter('model_collapse_path').get_parameter_value().string_value
+        model_grab_path = self.get_parameter('model_grab_path').get_parameter_value().string_value
+        self.get_logger().info('正在加载 YOLO 模型...')
+        self.model_collapse = YOLO(model_collapse_path)
+        self.model_grab = YOLO(model_grab_path)
+
+        self.get_logger().info(
+            f'类别配置：内置可夹取={sorted(self.GRAB_CLASSES)}；'
+            f'强制躺瓶={sorted(self.FORCE_LYING_CLASSES)}；'
+            f'外置竖瓶触发={sorted(self.VERTICAL_CLASSES)}；'
+            f'竖瓶宽高比阈值 h/w>={self.vertical_min_aspect_ratio:.2f}'
+        )
+
+        # ---------- 覆盖导航变量 ----------
+        self.waypoints = []
+        self.current_wp_idx = 0
+        self.goal_handle = None
+        self.nav_mode = None
+        self.mission_started = False
+        self.breakpoint_pose: Optional[PoseStamped] = None
+
+        # ---------- 抓取/撞击变量，基本沿用 1.py ----------
+        self.task_state = TASK_IDLE
+        self.current_tof_dist_mm = int(self.tof_default_mm)
+        self.tof_history = deque(maxlen=self.tof_filter_window)
+        self.last_valid_tof_time = 0.0
+        self.REQUIRED_ALIGNED_FRAMES = self.grab_required_aligned_frames
+        self.aligned_grab_count = 0
+        self.aligned_collapse_count = 0
+        self.lost_patience = 0
+        self.seek_lost_frames = 0
+        self.MAX_SEEK_LYING_FRAMES = 180
+
+        self.locked_grab_cls = None
+        self.locked_collapse_cls = None
+        # 当前夹在爪子里的目标类别和分类。分类投放时使用。
+        self.current_carry_cls = None
+        self.current_carry_category = None
+        self._last_detection_log_time = {}
+        # v12：竖瓶撞倒后，保留“刚才被撞倒的类别”，让内置相机重捕获时优先找它。
+        self.expected_lie_cls_after_collapse = None
+        self.grab_from_collapse = False
+        self.post_collapse_reseek_count = 0
+        self.anchor_tx, self.anchor_ty = None, None
+        self.MAX_TRACKING_DIST = self.grab_tracking_max_dist_px
+        self.collapse_smooth_tx = None
+        self.collapse_align_start_time = None
+        self.smooth_tx, self.smooth_ty, self.smooth_angle = None, None, None
+        self.ALPHA = 0.25
+        self.z_locked = False
+        self.grab_align_start_time = None
+
+        # 覆盖导航/搜索阶段的“候选目标连续确认”缓存。
+        # 只有连续若干帧识别到同一类别、位置接近的候选目标，才会真正打断 Nav2。
+        self.lie_confirm_count = 0
+        self.lie_pending_cls = None
+        self.lie_pending_tx = None
+        self.lie_pending_ty = None
+        self.lie_miss_count = 0
+        self.lie_candidate_brake_count = 0
+        self.grab_tracking_miss_count = 0
+        self.grab_aligned_miss_count = 0
+        self.vertical_confirm_count = 0
+        self.vertical_pending_cls = None
+        self.vertical_pending_tx = None
+        self.vertical_pending_ty = None
+        self.trigger_cooldown_until = 0.0
+
+        self.pid_yaw_collapse = PID(kp=0.12, ki=0.01, kd=0.005)
+        self.pid_x_grab = PIDController(kp=0.002, ki=0.0002, kd=0.0005, min_out=0.015, max_out=0.1)
+        self.pid_y_grab = PIDController(kp=0.002, ki=0.0002, kd=0.0005, min_out=0.015, max_out=0.1)
+        self.pid_z_grab = PIDController(kp=0.5, ki=0.05, kd=0.05, min_out=self.grab_z_min_out, max_out=self.grab_z_max_out)
+
+        self.action_in_progress = False
+        self.is_inferencing = False
+
+        # ---------- 语音播报状态 ----------
+        self.asr_module = None
+        self.voice_queue = deque(maxlen=self.voice_queue_max_len)
+        self.voice_last_sent_time = 0.0
+        self.voice_recent_keys = {}
+        self.voice_timer = None
+        self.init_voice_module()
+
+        # ---------- 初始化 ----------
+        self.get_logger().info('等待动作服务器连接...')
+        if not self.nav_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().warn('尚未检测到 Nav2 navigate_to_pose，仍会生成路径预览。')
+        if not self.arm_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('无法连接到 /move_arm 动作服务器')
+        if not self.gripper_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError('无法连接到 /gripper 动作服务器')
+
+        self.send_arm_goal(0.16, 0.10)
+        self.send_gripper_goal(1, 0.5)  # 1: 张开，2: 闭合，沿用你的原代码约定
+
+        self.generate_and_preview_path()
+
+        if self.start_requires_g:
+            self.get_logger().info('轨迹已生成。请在 RViz2 确认后输入 G 并回车开始任务。')
+            self.confirm_timer = self.create_timer(1.0, self.wait_for_user_confirmation)
+        else:
+            self.start_coverage_mission()
+
+    # =========================
+    # 通用底层动作
+    # =========================
+    def get_string_set_param(self, name: str):
+        """读取 ROS 参数中的字符串数组，并转换成去空白的 set。"""
+        raw_value = self.get_parameter(name).value
+        if raw_value is None:
+            return set()
+        if isinstance(raw_value, str):
+            items = [item.strip() for item in raw_value.split(',')]
+        else:
+            items = [str(item).strip() for item in raw_value]
+        return {item for item in items if item}
+
+    def init_voice_module(self):
+        """初始化语音播报模块。
+
+        注意：相机识别候选阶段不播报，只有确认锁定并准备对准/抓取时才把目标播报加入队列，
+        避免因为误检测导致反复语音提示。
+        """
+        if not self.voice_enabled:
+            self.get_logger().info('语音播报已关闭：voice_enabled=False')
+            return
+        if smbus is None:
+            self.get_logger().warn('语音播报不可用：未找到 smbus 模块。需要在机器人端安装 python3-smbus 或对应库。')
+            return
+
+        try:
+            self.asr_module = ASRModule(self.voice_i2c_address, bus=self.voice_i2c_bus)
+            if self.voice_startup_init:
+                # 来自 test.py：开启播报 [0x09, 0x00]，设置音量 [0x07, 0x00]。
+                # 这里必须沿用 test.py 的 0.5s 级别延时；太短时模块可能收到 I2C 包但没来得及切换状态。
+                ok_enable = self.asr_module.wire_write_data_array(ASR_SPEAK_ADDR, [0x09, 0x00], 2)
+                self.get_logger().info(f'语音初始化：开启播报指令发送 {"成功" if ok_enable else "失败"}')
+                time.sleep(self.voice_init_delay_sec)
+                ok_volume = self.asr_module.wire_write_data_array(ASR_SPEAK_ADDR, [self.voice_volume_cmd, 0x00], 2)
+                self.get_logger().info(f'语音初始化：音量指令 0x{self.voice_volume_cmd:02X} 发送 {"成功" if ok_volume else "失败"}')
+                time.sleep(self.voice_init_delay_sec)
+            self.voice_timer = self.create_timer(0.10, self.process_voice_queue)
+            self.get_logger().info(
+                f'语音播报模块已启用：I2C bus={self.voice_i2c_bus}，address=0x{self.voice_i2c_address:02X}，'
+                f'volume_cmd=0x{self.voice_volume_cmd:02X}，speech_gap={self.voice_speech_gap_sec:.1f}s，'
+                f'init_delay={self.voice_init_delay_sec:.2f}s'
+            )
+            if self.voice_self_test_on_start:
+                # 直接播报一次，绕过队列和 ROS timer，用来判断 integrated 节点本身是否能驱动语音模块。
+                test_id = self.VOICE_EVENT_IDS.get('route_ready', 0x0F)
+                ok_test = self.asr_module.speak(ASR_ANNOUNCER, test_id)
+                self.voice_last_sent_time = time.time()
+                self.voice_recent_keys['event:route_ready'] = self.voice_last_sent_time
+                self.get_logger().info(
+                    f'语音启动自检：已直接发送“已确定导航路线” ID=0x{test_id:02X}，结果={"成功" if ok_test else "失败"}'
+                )
+        except Exception as e:
+            self.asr_module = None
+            self.get_logger().warn(f'语音播报模块初始化失败，后续将只打印日志不播报：{e}')
+
+    def process_voice_queue(self):
+        if self.asr_module is None or not self.voice_queue:
+            return
+        now = time.time()
+        if now - self.voice_last_sent_time < self.voice_speech_gap_sec:
+            return
+
+        cmd, speech_id, text = self.voice_queue.popleft()
+        ok = self.asr_module.speak(cmd, speech_id)
+        self.voice_last_sent_time = now
+        if ok:
+            self.get_logger().info(f'语音播报：{text} (ID=0x{speech_id:02X})')
+        else:
+            self.get_logger().warn(f'语音播报发送失败：{text} (ID=0x{speech_id:02X})')
+
+    def queue_voice(self, speech_id: Optional[int], text: str, key: Optional[str] = None, repeat_cooldown_sec: Optional[float] = None):
+        if self.asr_module is None or speech_id is None:
+            return
+        now = time.time()
+        if repeat_cooldown_sec is None:
+            repeat_cooldown_sec = self.voice_repeat_cooldown_sec
+        if key:
+            last = self.voice_recent_keys.get(key, 0.0)
+            if repeat_cooldown_sec > 0.0 and now - last < repeat_cooldown_sec:
+                return
+            self.voice_recent_keys[key] = now
+        self.voice_queue.append((ASR_ANNOUNCER, int(speech_id), text))
+        if self.voice_log_enqueue:
+            self.get_logger().info(f'语音入队：{text} (ID=0x{int(speech_id):02X}, queue={len(self.voice_queue)})')
+
+    def speak_event(self, event_key: str, repeat_cooldown_sec: Optional[float] = None):
+        speech_id = self.VOICE_EVENT_IDS.get(event_key)
+        event_text_map = {
+            'go_bottle_area': '正在前往塑料瓶回收区',
+            'go_can_area': '正在前往易拉罐回收区',
+            'start_cleaning': '开始清理',
+            'end_cleaning': '结束清理',
+            'go_start': '正在前往起始点',
+            'return_breakpoint': '正在返回间断点',
+            'route_ready': '已确定导航路线',
+            'start_grab': '发现前方物品，正在抓取',
+            'too_far': '发现前方物品，距离过远，无法抓取',
+            'grab_done': '抓取结束',
+        }
+        self.queue_voice(
+            speech_id,
+            event_text_map.get(event_key, event_key),
+            key=f'event:{event_key}',
+            repeat_cooldown_sec=repeat_cooldown_sec,
+        )
+
+    def speak_detected_target(self, cls_name: Optional[str], repeat_cooldown_sec: Optional[float] = None):
+        """播报已确认锁定的目标具体类型。
+
+        只在已经确认要处理该目标时调用，不在候选帧里调用。
+        """
+        if not cls_name:
+            return
+        speech_id = self.VOICE_TARGET_IDS.get(cls_name)
+        display_name = self.target_display_name(cls_name)
+        self.queue_voice(
+            speech_id,
+            f'检测到{display_name}',
+            key=f'target:{cls_name}',
+            repeat_cooldown_sec=repeat_cooldown_sec,
+        )
+
+    def destroy_timer_safe(self, name: str):
+        timer = getattr(self, name, None)
+        if timer is not None:
+            try:
+                self.destroy_timer(timer)
+            except Exception:
+                pass
+            setattr(self, name, None)
+
+    def tof_cb(self, msg: Range):
+        # ToF 偶发跳变会直接导致撞击距离忽短忽长；这里只接收合理范围内的样本，
+        # 撞击时再取最近样本的中值，而不是使用单帧读数。
+        if msg.range < msg.max_range:
+            dist_mm = float(msg.range * 1000.0)
+            if self.tof_valid_min_mm <= dist_mm <= self.tof_valid_max_mm:
+                self.current_tof_dist_mm = int(dist_mm)
+                self.tof_history.append(dist_mm)
+                self.last_valid_tof_time = time.time()
+
+    def get_filtered_tof_mm(self) -> int:
+        if self.tof_history:
+            return int(float(np.median(np.array(self.tof_history, dtype=np.float32))))
+        return int(self.current_tof_dist_mm if self.current_tof_dist_mm else self.tof_default_mm)
+
+    def drive_chassis(self, vx=0.0, vy=0.0, vz=0.0):
+        msg = Twist()
+        msg.linear.x = float(vx)
+        msg.linear.y = float(vy)
+        # 沿用 1.py 中 vz * 0.02 的比例换算
+        msg.angular.z = float(vz * 0.02)
+        self.pub_cmd_vel.publish(msg)
+
+    def send_arm_goal(self, target_x_m, target_z_m):
+        goal_msg = MoveArm.Goal()
+        goal_msg.x = float(target_x_m)
+        goal_msg.z = float(target_z_m)
+        goal_msg.relative = False
+        self.arm_client.send_goal_async(goal_msg)
+
+    def send_gripper_goal(self, target_state, power=0.5):
+        goal_msg = GripperControl.Goal()
+        goal_msg.target_state = int(target_state)
+        goal_msg.power = float(power)
+        self.gripper_client.send_goal_async(goal_msg)
+
+    # =========================
+    # 覆盖路径生成，来自 stadium_coverage_node
+    # =========================
+    def wait_for_user_confirmation(self):
+        if self.mission_started:
+            return
+        i, _, _ = select.select([sys.stdin], [], [], 0.1)
+        if i:
+            user_input = sys.stdin.readline().strip()
+            if user_input.upper() == 'G':
+                self.destroy_timer_safe('confirm_timer')
+                self.start_coverage_mission()
+
+    def start_coverage_mission(self):
+        if not self.waypoints:
+            self.get_logger().error('没有可执行的覆盖航点，任务无法启动。')
+            return
+        self.mission_started = True
+        self.task_state = TASK_COVERAGE_NAV
+        self.get_logger().info('开始全覆盖导航；视觉检测将作为高优先级打断。')
+        self.speak_event('start_cleaning', repeat_cooldown_sec=30.0)
+        self.send_next_coverage_goal()
+
+    def get_clean_cell_from_map(self, yaml_path, pgm_path):
+        with open(yaml_path, 'r') as f:
+            config = yaml.safe_load(f)
+            res = config.get('resolution', 0.05)
+            origin = config.get('origin', [0.0, 0.0, 0.0])
+
+        img = cv2.imread(pgm_path, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise FileNotFoundError(f'无法读取地图文件: {pgm_path}')
+        h, w = img.shape
+        _, binary = cv2.threshold(img, 250, 255, cv2.THRESH_BINARY)
+
+        # 供覆盖航点安全投影使用：白色区域视为可通行，距离变换给出到最近障碍/未知区的距离。
+        self.map_resolution = float(res)
+        self.map_origin = origin
+        self.map_height = int(h)
+        self.map_width = int(w)
+        free_mask = (binary > 0).astype(np.uint8)
+        self.clearance_map_m = cv2.distanceTransform(free_mask, cv2.DIST_L2, 5) * float(res)
+
+        # 先从原始自由区轮廓中提取“内部障碍物孔洞”。
+        # 这些孔洞通常就是场地中间的柱子/障碍物。v4 会专门扩大这些孔洞，
+        # 并过滤它们周围的短碎片 swath，减少机器人在障碍物附近绕圈。
+        raw_contours, raw_hierarchy = cv2.findContours(binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        self.inner_obstacle_mask = np.zeros_like(binary, dtype=np.uint8)
+        if raw_contours and raw_hierarchy is not None:
+            raw_max_idx = int(np.argmax([cv2.contourArea(c) for c in raw_contours]))
+            for i, c in enumerate(raw_contours):
+                if i != raw_max_idx and raw_hierarchy[0][i][3] == raw_max_idx and cv2.contourArea(c) > 20:
+                    cv2.drawContours(self.inner_obstacle_mask, [c], -1, 255, thickness=-1)
+
+        if np.count_nonzero(self.inner_obstacle_mask) > 0:
+            obstacle_free = (self.inner_obstacle_mask == 0).astype(np.uint8)
+            self.inner_obstacle_clearance_m = cv2.distanceTransform(obstacle_free, cv2.DIST_L2, 5) * float(res)
+        else:
+            self.inner_obstacle_clearance_m = None
+
+        # 用“腐蚀后的自由空间”生成 Fields2Cover 几何边界，相当于先把墙/障碍物膨胀，
+        # 再规划覆盖线。这样生成的 swath 本身就不会贴在 Nav2 膨胀层上。
+        coverage_binary = binary.copy()
+        erosion_px = int(round(self.coverage_cell_erosion_m / float(res))) if float(res) > 0 else 0
+        if erosion_px > 0:
+            kernel_size = 2 * erosion_px + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+            eroded = cv2.erode(binary, kernel, iterations=1)
+            if np.count_nonzero(eroded) > 100:
+                coverage_binary = eroded
+                self.get_logger().info(f'覆盖区域已向内腐蚀 {self.coverage_cell_erosion_m:.2f}m，用于避开墙边/障碍膨胀层。')
+            else:
+                self.get_logger().warn('coverage_cell_erosion_m 过大导致可覆盖区域几乎为空，已退回未腐蚀地图。')
+
+        keepout_px = int(round(self.coverage_inner_obstacle_keepout_m / float(res))) if float(res) > 0 else 0
+        if keepout_px > 0 and np.count_nonzero(self.inner_obstacle_mask) > 0:
+            kernel_size = 2 * keepout_px + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+            inner_keepout = cv2.dilate(self.inner_obstacle_mask, kernel, iterations=1)
+            coverage_binary[inner_keepout > 0] = 0
+            self.get_logger().info(
+                f'内部障碍物额外保留 {self.coverage_inner_obstacle_keepout_m:.2f}m 安全圈，用于减少障碍物旁碎片路径。'
+            )
+
+        contours, hierarchy = cv2.findContours(coverage_binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            raise RuntimeError('地图中没有找到可用轮廓')
+        max_idx = int(np.argmax([cv2.contourArea(c) for c in contours]))
+        cell = f2c.Cell()
+
+        def add_ring(contour, is_outer):
+            epsilon = (0.02 if is_outer else 0.005) * cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(contour, epsilon, True)
+            if len(approx) < 3:
+                return
+
+            pts = []
+            for pt in approx:
+                px, py = pt[0][0], pt[0][1]
+                pts.append((origin[0] + (px * res), origin[1] + ((h - py) * res)))
+
+            area = sum(
+                pts[i][0] * pts[(i + 1) % len(pts)][1]
+                - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                for i in range(len(pts))
+            )
+            if (area > 0) != is_outer:
+                pts.reverse()
+
+            ring = f2c.LinearRing()
+            for wx, wy in pts:
+                ring.addPoint(wx, wy)
+            ring.addPoint(pts[0][0], pts[0][1])
+            cell.addRing(ring)
+
+        add_ring(contours[max_idx], True)
+        if hierarchy is not None:
+            for i, c in enumerate(contours):
+                if i != max_idx and hierarchy[0][i][3] == max_idx and cv2.contourArea(c) > 20:
+                    add_ring(c, False)
+        return cell
+
+    def world_to_map_pixel(self, x: float, y: float) -> Optional[Tuple[int, int]]:
+        if self.map_resolution is None or self.map_origin is None or self.map_height is None or self.map_width is None:
+            return None
+        px = int(round((x - self.map_origin[0]) / self.map_resolution))
+        py = int(round(self.map_height - ((y - self.map_origin[1]) / self.map_resolution)))
+        if px < 0 or px >= self.map_width or py < 0 or py >= self.map_height:
+            return None
+        return px, py
+
+    def map_pixel_to_world(self, px: int, py: int) -> Tuple[float, float]:
+        wx = self.map_origin[0] + px * self.map_resolution
+        wy = self.map_origin[1] + (self.map_height - py) * self.map_resolution
+        return float(wx), float(wy)
+
+    def clearance_at_world(self, x: float, y: float) -> float:
+        if self.clearance_map_m is None:
+            return 999.0
+        pix = self.world_to_map_pixel(x, y)
+        if pix is None:
+            return 0.0
+        px, py = pix
+        return float(self.clearance_map_m[py, px])
+
+    def project_to_safe_goal(self, x: float, y: float) -> Optional[Tuple[float, float, float]]:
+        """把贴墙/贴障碍的覆盖端点投影到最近的安全自由点。
+
+        返回 (safe_x, safe_y, clearance_m)。若附近找不到满足 clearance 的点，返回 None。
+        """
+        if not self.coverage_use_safe_goal_projection or self.clearance_map_m is None:
+            return x, y, self.clearance_at_world(x, y)
+
+        current_clearance = self.clearance_at_world(x, y)
+        if current_clearance >= self.coverage_min_clearance_m:
+            return x, y, current_clearance
+
+        center = self.world_to_map_pixel(x, y)
+        if center is None:
+            return None
+        cx, cy = center
+        r_px = max(1, int(math.ceil(self.coverage_safe_projection_radius_m / self.map_resolution)))
+        x0, x1 = max(0, cx - r_px), min(self.map_width, cx + r_px + 1)
+        y0, y1 = max(0, cy - r_px), min(self.map_height, cy + r_px + 1)
+        crop = self.clearance_map_m[y0:y1, x0:x1]
+        safe_mask = crop >= self.coverage_min_clearance_m
+        if not np.any(safe_mask):
+            return None
+
+        yy, xx = np.nonzero(safe_mask)
+        abs_x = xx + x0
+        abs_y = yy + y0
+        # 优先选离原始端点最近的安全点；距离相同时偏向 clearance 更大的点。
+        d2 = (abs_x - cx) ** 2 + (abs_y - cy) ** 2
+        score = d2 - (crop[yy, xx] / max(self.map_resolution, 1e-6)) * 0.01
+        best_i = int(np.argmin(score))
+        safe_x, safe_y = self.map_pixel_to_world(int(abs_x[best_i]), int(abs_y[best_i]))
+        return safe_x, safe_y, float(self.clearance_map_m[int(abs_y[best_i]), int(abs_x[best_i])])
+
+    def inner_obstacle_clearance_at_world(self, x: float, y: float) -> float:
+        if self.inner_obstacle_clearance_m is None:
+            return 999.0
+        pix = self.world_to_map_pixel(x, y)
+        if pix is None:
+            return 0.0
+        px, py = pix
+        return float(self.inner_obstacle_clearance_m[py, px])
+
+    def min_inner_obstacle_clearance_on_segment(self, sx: float, sy: float, ex: float, ey: float) -> float:
+        if self.inner_obstacle_clearance_m is None:
+            return 999.0
+        length = math.hypot(ex - sx, ey - sy)
+        if length <= 1e-6:
+            return self.inner_obstacle_clearance_at_world(sx, sy)
+        n = max(2, int(math.ceil(length / self.coverage_swath_sample_step_m)) + 1)
+        min_clearance = 999.0
+        for k in range(n):
+            t = k / (n - 1)
+            x = sx + (ex - sx) * t
+            y = sy + (ey - sy) * t
+            min_clearance = min(min_clearance, self.inner_obstacle_clearance_at_world(x, y))
+        return min_clearance
+
+    def make_coverage_pose(self, x: float, y: float, yaw: float) -> PoseStamped:
+        pose = PoseStamped()
+        pose.header.frame_id = self.map_frame
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.pose.position.x = float(x)
+        pose.pose.position.y = float(y)
+        qz, qw = yaw_to_quat(yaw)
+        pose.pose.orientation.z = qz
+        pose.pose.orientation.w = qw
+        return pose
+
+    def generate_and_preview_path(self):
+        robot = f2c.Robot()
+        robot.robot_width = self.coverage_robot_width
+        robot.op_width = self.coverage_op_width
+        robot.min_radius = 0.01
+        robot.max_vel = 0.2
+
+        self.get_logger().info('提取地图几何边界并生成覆盖航点...')
+        try:
+            cell = self.get_clean_cell_from_map(self.map_yaml, self.map_pgm)
+        except Exception as e:
+            self.get_logger().error(f'地图解析异常: {e}')
+            return
+
+        sg = f2c.SG_BruteForce()
+        try:
+            obj_func = f2c.OBJ_SwathLength()
+            opt_angle = sg.computeBestAngle(obj_func, robot.op_width, cell)
+        except Exception:
+            opt_angle = 0.0
+
+        swaths = sg.generateSwaths(opt_angle, robot.op_width, cell)
+        sorted_swaths = f2c.RP_Boustrophedon().genSortedSwaths(swaths)
+
+        self.waypoints.clear()
+        rviz_path = Path()
+        rviz_path.header.frame_id = self.map_frame
+        rviz_path.header.stamp = self.get_clock().now().to_msg()
+
+        skipped_short = 0
+        skipped_near_obstacle_fragments = 0
+        projected_goals = 0
+        skipped_unsafe = 0
+        trim_m = self.coverage_endpoint_trim_m
+
+        for i in range(sorted_swaths.size()):
+            swath = sorted_swaths.at(i)
+            line = swath.getPath()
+            p_start = line.startPoint()
+            p_end = line.endPoint()
+
+            sx, sy = float(p_start.getX()), float(p_start.getY())
+            ex, ey = float(p_end.getX()), float(p_end.getY())
+            dx, dy = ex - sx, ey - sy
+            length = math.hypot(dx, dy)
+            if length < max(0.05, self.coverage_min_swath_length_m):
+                skipped_short += 1
+                continue
+
+            # v4：Fields2Cover 遇到内部障碍物时会产生很多短碎片线段，
+            # Nav2 在这些线段之间切换时容易表现成“绕圈”。
+            # 因此跳过贴近内部障碍物的短 swath，只保留主要长覆盖线。
+            if self.coverage_skip_near_obstacle_fragments:
+                min_inner_clearance = self.min_inner_obstacle_clearance_on_segment(sx, sy, ex, ey)
+                if (
+                    length <= self.coverage_near_obstacle_max_swath_length_m
+                    and min_inner_clearance < self.coverage_near_obstacle_min_clearance_m
+                ):
+                    skipped_near_obstacle_fragments += 1
+                    continue
+
+            ux, uy = dx / length, dy / length
+            local_trim = min(trim_m, max(0.0, (length - self.coverage_min_swath_length_m) * 0.5))
+            sx_t, sy_t = sx + ux * local_trim, sy + uy * local_trim
+            ex_t, ey_t = ex - ux * local_trim, ey - uy * local_trim
+            yaw = math.atan2(ey - sy, ex - sx)
+
+            safe_points = []
+            for raw_x, raw_y in [(sx_t, sy_t), (ex_t, ey_t)]:
+                before_clearance = self.clearance_at_world(raw_x, raw_y)
+                projected = self.project_to_safe_goal(raw_x, raw_y)
+                if projected is None:
+                    skipped_unsafe += 1
+                    if self.coverage_skip_unsafe_waypoints:
+                        safe_points.append(None)
+                        continue
+                    safe_points.append((raw_x, raw_y))
+                    continue
+                safe_x, safe_y, after_clearance = projected
+                if math.hypot(safe_x - raw_x, safe_y - raw_y) > 1e-3 or after_clearance > before_clearance + 1e-3:
+                    projected_goals += 1
+                safe_points.append((safe_x, safe_y))
+
+            if any(p is None for p in safe_points):
+                continue
+
+            pose_start = self.make_coverage_pose(safe_points[0][0], safe_points[0][1], yaw)
+            pose_end = self.make_coverage_pose(safe_points[1][0], safe_points[1][1], yaw)
+
+            # 避免连续重复点让 Nav2 反复处理零距离目标。
+            for pose in [pose_start, pose_end]:
+                if self.waypoints:
+                    last = self.waypoints[-1].pose.position
+                    if math.hypot(pose.pose.position.x - last.x, pose.pose.position.y - last.y) < 0.05:
+                        continue
+                self.waypoints.append(pose)
+                rviz_path.poses.append(pose)
+
+        self.path_pub.publish(rviz_path)
+        self.path_pub_timer = self.create_timer(2.0, lambda: self.path_pub.publish(rviz_path))
+        self.get_logger().info(
+            f'覆盖航点生成完毕，共 {len(self.waypoints)} 个端点；'
+            f'地图腐蚀 {self.coverage_cell_erosion_m:.2f}m，端点内缩 {trim_m:.2f}m，安全 clearance≥{self.coverage_min_clearance_m:.2f}m；'
+            f'投影 {projected_goals} 个，跳过短 swath {skipped_short} 条，'
+            f'跳过障碍物旁碎片 swath {skipped_near_obstacle_fragments} 条，跳过不安全端点 {skipped_unsafe} 个。'
+        )
+        self.speak_event('route_ready', repeat_cooldown_sec=30.0)
+
+    # =========================
+    # Nav2 调度
+    # =========================
+    def send_next_coverage_goal(self):
+        if self.task_state != TASK_COVERAGE_NAV:
+            return
+        if self.current_wp_idx >= len(self.waypoints):
+            self.task_state = TASK_DONE
+            self.get_logger().info('全图覆盖任务结束。')
+            self.speak_event('end_cleaning', repeat_cooldown_sec=30.0)
+            return
+
+        goal_msg = NavigateToPose.Goal()
+        goal_msg.pose = self.waypoints[self.current_wp_idx]
+        goal_msg.pose.header.stamp = self.get_clock().now().to_msg()
+
+        x = goal_msg.pose.pose.position.x
+        y = goal_msg.pose.pose.position.y
+        self.nav_mode = NAV_MODE_COVERAGE
+        self.get_logger().info(f'覆盖导航 [{self.current_wp_idx + 1}/{len(self.waypoints)}] -> X={x:.2f}, Y={y:.2f}')
+
+        future = self.nav_client.send_goal_async(goal_msg)
+        future.add_done_callback(lambda f: self.nav_goal_response_callback(f, NAV_MODE_COVERAGE))
+
+    def make_pose(self, x: float, y: float, yaw: float) -> PoseStamped:
+        pose = PoseStamped()
+        pose.header.frame_id = self.map_frame
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.pose.position.x = float(x)
+        pose.pose.position.y = float(y)
+        qz, qw = yaw_to_quat(yaw)
+        pose.pose.orientation.z = qz
+        pose.pose.orientation.w = qw
+        return pose
+
+    def get_target_category(self, cls_name: Optional[str]) -> str:
+        """根据 YOLO 类别名返回分类：bottle / can / unknown。"""
+        if cls_name in self.CAN_CLASSES:
+            return 'can'
+        if cls_name in self.BOTTLE_CLASSES:
+            return 'bottle'
+        return 'unknown'
+
+    def category_display_name(self, cls_name: Optional[str]) -> str:
+        """把内部分类名转换成中文，专门用于终端打印。"""
+        category = self.get_target_category(cls_name)
+        if category == 'can':
+            return '易拉罐'
+        if category == 'bottle':
+            return '饮料瓶'
+        return '未知分类'
+
+    def category_short_name(self, cls_name: Optional[str]) -> str:
+        """OpenCV 调试图上尽量使用 ASCII，避免中文显示异常。"""
+        category = self.get_target_category(cls_name)
+        if category == 'can':
+            return 'can'
+        if category == 'bottle':
+            return 'bottle'
+        return 'unknown'
+
+    def target_display_name(self, cls_name: Optional[str]) -> str:
+        if not cls_name:
+            return '未知目标'
+        return self.TARGET_DISPLAY_NAMES.get(cls_name, str(cls_name))
+
+    def log_detection_info(
+        self,
+        stage: str,
+        cls_name: Optional[str],
+        conf: Optional[float] = None,
+        tx: Optional[float] = None,
+        ty: Optional[float] = None,
+        extra: str = '',
+        throttle_sec: Optional[float] = None,
+    ):
+        """打印目标类别和饮料瓶/易拉罐分类信息。
+
+        相机回调频率较高，因此默认按 stage+类别 节流，避免终端刷屏。
+        重要事件可传 throttle_sec=0.0 强制打印。
+        """
+        if cls_name is None:
+            cls_name = 'None'
+        if throttle_sec is None:
+            throttle_sec = self.detection_log_interval_sec
+
+        key = (stage, str(cls_name))
+        now = time.time()
+        if throttle_sec > 0.0:
+            last = self._last_detection_log_time.get(key, 0.0)
+            if now - last < throttle_sec:
+                return
+        self._last_detection_log_time[key] = now
+
+        category_name = self.category_display_name(cls_name)
+        target_name = self.target_display_name(cls_name)
+        parts = [f'{stage}: 目标类型={cls_name}({target_name})', f'分类={category_name}']
+        if conf is not None:
+            parts.append(f'置信度={conf:.2f}')
+        if tx is not None and ty is not None:
+            parts.append(f'中心=({tx:.0f},{ty:.0f})')
+        if extra:
+            parts.append(extra)
+        self.get_logger().info('，'.join(parts))
+
+    def get_dropoff_pose_for_current_target(self) -> PoseStamped:
+        """根据当前夹取目标分类返回对应投放点；未知类别默认按饮料瓶处理。"""
+        if self.current_carry_category == 'can':
+            return self.make_pose(self.can_dropoff_x, self.can_dropoff_y, self.can_dropoff_yaw)
+        return self.make_pose(self.dropoff_x, self.dropoff_y, self.dropoff_yaw)
+
+    def send_single_nav_goal(self, pose: PoseStamped, mode: str):
+        goal_msg = NavigateToPose.Goal()
+        goal_msg.pose = pose
+        goal_msg.pose.header.stamp = self.get_clock().now().to_msg()
+        self.nav_mode = mode
+        future = self.nav_client.send_goal_async(goal_msg)
+        future.add_done_callback(lambda f: self.nav_goal_response_callback(f, mode))
+
+    def nav_goal_response_callback(self, future, mode: str):
+        try:
+            goal_handle = future.result()
+        except Exception as e:
+            self.get_logger().error(f'Nav2 goal response 异常: {e}')
+            self.handle_nav_failure(mode)
+            return
+
+        # 新目标才更新 goal_handle；旧的异步回调不应覆盖当前 handle
+        if mode == self.nav_mode:
+            self.goal_handle = goal_handle
+
+        if not goal_handle.accepted:
+            self.get_logger().warn(f'Nav2 拒绝目标，mode={mode}')
+            self.handle_nav_failure(mode)
+            return
+
+        goal_handle.get_result_async().add_done_callback(lambda f: self.nav_result_callback(f, mode))
+
+    def nav_result_callback(self, future, mode: str):
+        # 旧的覆盖目标被取消后，可能仍然会回来一个 result；若当前 mode/state 已变化，忽略。
+        if mode != self.nav_mode:
+            return
+
+        try:
+            _ = future.result()
+        except Exception as e:
+            self.get_logger().warn(f'Nav2 result 异常，mode={mode}: {e}')
+
+        if mode == NAV_MODE_COVERAGE:
+            if self.task_state != TASK_COVERAGE_NAV:
+                return
+            self.current_wp_idx += 1
+            self.send_next_coverage_goal()
+
+        elif mode == NAV_MODE_DROPOFF:
+            if self.task_state != TASK_NAV_TO_DROPOFF:
+                return
+            self.get_logger().info('已到达投放点，开始放置瓶子。')
+            self.execute_dropoff_pipeline()
+
+        elif mode == NAV_MODE_RETURN:
+            if self.task_state != TASK_RETURN_BREAKPOINT:
+                return
+            self.get_logger().info('已返回打断点，继续原覆盖任务。')
+            self.breakpoint_pose = None
+            self.reset_vision_tracking()
+            self.trigger_cooldown_until = time.time() + self.trigger_cooldown_sec
+            self.task_state = TASK_COVERAGE_NAV
+            self.nav_mode = NAV_MODE_COVERAGE
+            self.send_next_coverage_goal()
+
+    def handle_nav_failure(self, mode: str):
+        if mode == NAV_MODE_COVERAGE:
+            if self.task_state == TASK_COVERAGE_NAV:
+                self.current_wp_idx += 1
+                self.send_next_coverage_goal()
+        elif mode == NAV_MODE_DROPOFF:
+            self.get_logger().error('投放点导航失败。为了避免一直夹着瓶子，停止任务并保持夹爪闭合。')
+            self.task_state = TASK_DONE
+            self.drive_chassis(0, 0, 0)
+        elif mode == NAV_MODE_RETURN:
+            self.get_logger().warn('返回断点失败，将直接继续当前覆盖航点。')
+            self.breakpoint_pose = None
+            self.task_state = TASK_COVERAGE_NAV
+            self.send_next_coverage_goal()
+
+    def cancel_current_nav_and_then(self, after_cancel_cb):
+        self.drive_chassis(0, 0, 0)
+        if self.goal_handle is None:
+            after_cancel_cb()
+            return
+        try:
+            cancel_future = self.goal_handle.cancel_goal_async()
+            cancel_future.add_done_callback(lambda _: after_cancel_cb())
+        except Exception as e:
+            self.get_logger().warn(f'取消 Nav2 目标失败或目标已结束: {e}')
+            after_cancel_cb()
+
+    def get_robot_pose_in_map(self) -> Optional[PoseStamped]:
+        if self.tf_buffer is None:
+            return None
+        try:
+            trans = self.tf_buffer.lookup_transform(
+                self.map_frame,
+                self.robot_base_frame,
+                Time(),
+                timeout=Duration(seconds=0.2),
+            )
+        except TransformException as e:
+            self.get_logger().warn(f'读取 TF {self.map_frame}->{self.robot_base_frame} 失败: {e}')
+            return None
+
+        pose = PoseStamped()
+        pose.header.frame_id = self.map_frame
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.pose.position.x = trans.transform.translation.x
+        pose.pose.position.y = trans.transform.translation.y
+        pose.pose.position.z = trans.transform.translation.z
+        pose.pose.orientation = trans.transform.rotation
+        return pose
+
+    def fallback_breakpoint_pose(self) -> Optional[PoseStamped]:
+        # TF 失败时，至少回到“当前还没完成的覆盖目标点”。
+        if 0 <= self.current_wp_idx < len(self.waypoints):
+            return self.waypoints[self.current_wp_idx]
+        return None
+
+    # =========================
+    # 发现阶段防误检工具
+    # =========================
+    def detection_trigger_allowed(self) -> bool:
+        return time.time() >= self.trigger_cooldown_until
+
+    def reset_lie_confirmation(self):
+        self.lie_confirm_count = 0
+        self.lie_pending_cls = None
+        self.lie_pending_tx = None
+        self.lie_pending_ty = None
+        self.lie_miss_count = 0
+        self.lie_candidate_brake_count = 0
+
+    def hold_lie_confirmation_on_miss(self) -> bool:
+        """候选躺瓶短暂丢帧时保持确认进度，避免 1/2、2/3 后被单帧丢失清零。"""
+        if self.lie_confirm_count <= 0 or self.lie_pending_tx is None:
+            self.reset_lie_confirmation()
+            return False
+        self.lie_miss_count += 1
+        if self.lie_miss_count <= self.lying_confirm_miss_tolerance_frames:
+            return True
+        self.reset_lie_confirmation()
+        return False
+
+    def brake_for_lie_candidate(self):
+        """覆盖导航时看到疑似躺瓶，短暂停车给内置相机多看几帧。"""
+        if (
+            self.task_state == TASK_COVERAGE_NAV
+            and self.coverage_brake_on_lie_candidate
+            and self.lie_candidate_brake_count < self.lie_candidate_brake_frames
+        ):
+            self.drive_chassis(0, 0, 0)
+            self.lie_candidate_brake_count += 1
+
+    def reset_vertical_confirmation(self):
+        self.vertical_confirm_count = 0
+        self.vertical_pending_cls = None
+        self.vertical_pending_tx = None
+        self.vertical_pending_ty = None
+
+    def reset_discovery_confirmation(self):
+        self.reset_lie_confirmation()
+        self.reset_vertical_confirmation()
+
+    def box_passes_discovery_filters(self, box, x1: int, y1: int, x2: int, y2: int, img_shape) -> Tuple[bool, float]:
+        # 置信度过滤：减少偶发低置信度误识别。
+        conf = 1.0
+        try:
+            if getattr(box, 'conf', None) is not None:
+                conf = float(box.conf[0])
+        except Exception:
+            conf = 1.0
+        if conf < self.min_detection_conf:
+            return False, conf
+
+        # 面积过滤：极小框大概率是远处杂物/噪声。
+        h, w = img_shape[:2]
+        img_area = max(1, h * w)
+        box_area_ratio = max(0, x2 - x1) * max(0, y2 - y1) / img_area
+        if box_area_ratio < self.min_box_area_ratio:
+            return False, conf
+
+        return True, conf
+
+    def box_geometry_metrics(self, x1: int, y1: int, x2: int, y2: int, img_shape):
+        h, w = img_shape[:2]
+        box_w = max(1, x2 - x1)
+        box_h = max(1, y2 - y1)
+        img_area = max(1, h * w)
+        area_ratio = (box_w * box_h) / float(img_area)
+        elongation = max(box_w / float(box_h), box_h / float(box_w))
+        tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+        center_x_norm = abs(tx - (w // 2)) / float(max(1, w // 2))
+        center_y_norm = ty / float(max(1, h))
+        return box_w, box_h, area_ratio, elongation, tx, ty, center_x_norm, center_y_norm
+
+    def is_expected_post_collapse_class(self, cls_name: Optional[str]) -> bool:
+        return (
+            bool(cls_name)
+            and self.task_state in [TASK_SEEK_LYING, TASK_ALIGN_GRAB]
+            and self.grab_from_collapse
+            and self.expected_lie_cls_after_collapse is not None
+            and cls_name == self.expected_lie_cls_after_collapse
+        )
+
+    def should_force_lie_filter(self, cls_name: Optional[str]) -> bool:
+        return (
+            cls_name in self.FORCE_LYING_CLASSES
+            or (self.post_collapse_force_expected_class and self.is_expected_post_collapse_class(cls_name))
+        )
+
+    def seek_uses_normal_lie_logic(self) -> bool:
+        return self.task_state == TASK_SEEK_LYING and self.post_collapse_use_normal_lie_logic
+
+    def get_current_lie_required_frames(self) -> int:
+        if self.seek_uses_normal_lie_logic():
+            return self.lying_discovery_confirm_frames
+        return self.lying_seek_confirm_frames if self.task_state == TASK_SEEK_LYING else self.lying_discovery_confirm_frames
+
+    def get_current_lie_stable_px(self) -> float:
+        if self.seek_uses_normal_lie_logic():
+            return self.lying_stable_px
+        return self.lying_seek_stable_px if self.task_state == TASK_SEEK_LYING else self.lying_stable_px
+
+    def box_passes_lie_discovery_filters(self, box, x1: int, y1: int, x2: int, y2: int, img_shape, use_seek_thresholds: bool = False, cls_name: Optional[str] = None) -> Tuple[bool, float, str]:
+        """内置相机躺瓶发现阶段专用过滤。
+
+        误检最危险的时刻是覆盖导航中：一旦误触发就会取消 Nav2，进入视觉 PID，
+        于是小车可能原地旋转。这里比通用 detection filters 更严格。
+        """
+        conf = 1.0
+        try:
+            if getattr(box, 'conf', None) is not None:
+                conf = float(box.conf[0])
+        except Exception:
+            conf = 1.0
+        if self.should_force_lie_filter(cls_name):
+            min_conf = self.force_lying_min_detection_conf
+            min_area = self.force_lying_min_box_area_ratio
+            min_elong = self.force_lying_min_elongation_ratio
+            center_x_margin = self.force_lying_center_x_margin_ratio
+            min_center_y = 0.0
+            mode = 'force_lying'
+        elif use_seek_thresholds:
+            min_conf = self.lying_seek_min_detection_conf
+            min_area = self.lying_seek_min_box_area_ratio
+            min_elong = self.lying_seek_min_elongation_ratio
+            center_x_margin = self.lying_seek_center_x_margin_ratio
+            min_center_y = self.lying_seek_min_center_y_ratio
+            mode = 'seek'
+        else:
+            min_conf = self.lying_min_detection_conf
+            min_area = self.lying_min_box_area_ratio
+            min_elong = self.lying_min_elongation_ratio
+            center_x_margin = self.lying_center_x_margin_ratio
+            min_center_y = self.lying_min_center_y_ratio
+            mode = 'coverage'
+
+        if conf < min_conf:
+            return False, conf, f'{mode} conf {conf:.2f} < {min_conf:.2f}'
+
+        _, _, area_ratio, elongation, _, _, center_x_norm, center_y_norm = self.box_geometry_metrics(
+            x1, y1, x2, y2, img_shape
+        )
+        if area_ratio < min_area:
+            return False, conf, f'{mode} area {area_ratio:.4f} < {min_area:.4f}'
+        if self.lying_max_box_area_ratio > 0 and area_ratio > self.lying_max_box_area_ratio:
+            return False, conf, f'{mode} area {area_ratio:.2f} > {self.lying_max_box_area_ratio:.2f}'
+        if elongation < min_elong:
+            return False, conf, f'{mode} elongation {elongation:.2f} < {min_elong:.2f}'
+        if center_x_norm > center_x_margin:
+            return False, conf, f'{mode} center_x {center_x_norm:.2f} > {center_x_margin:.2f}'
+        if center_y_norm < min_center_y:
+            return False, conf, f'{mode} center_y {center_y_norm:.2f} < {min_center_y:.2f}'
+        return True, conf, f'{mode} conf={conf:.2f} area={area_ratio:.3f} elong={elongation:.2f}'
+
+    def box_passes_lie_tracking_filters(self, box, x1: int, y1: int, x2: int, y2: int, img_shape, cls_name: Optional[str] = None) -> bool:
+        """进入对准后仍保留轻量过滤，防止锁定误检后一直追踪地面纹理。
+
+        v12: 撞倒后的预期类别，以及 force_lying 类别，用更接近“原本躺瓶”的宽松门槛，
+        否则一两帧框形变化就会从 ALIGN_GRAB 掉回失败。
+        """
+        conf = 1.0
+        try:
+            if getattr(box, 'conf', None) is not None:
+                conf = float(box.conf[0])
+        except Exception:
+            conf = 1.0
+
+        if self.should_force_lie_filter(cls_name):
+            min_conf = min(self.track_min_detection_conf, self.force_lying_min_detection_conf)
+            min_area = min(self.track_min_box_area_ratio, self.force_lying_min_box_area_ratio)
+            min_elong = min(self.track_min_elongation_ratio, self.force_lying_min_elongation_ratio)
+        else:
+            min_conf = self.track_min_detection_conf
+            min_area = self.track_min_box_area_ratio
+            min_elong = self.track_min_elongation_ratio
+
+        if conf < min_conf:
+            return False
+        _, _, area_ratio, elongation, _, _, _, _ = self.box_geometry_metrics(x1, y1, x2, y2, img_shape)
+        if area_ratio < min_area:
+            return False
+        if elongation < min_elong:
+            return False
+        return True
+
+    def box_passes_vertical_shape_filter(self, x1: int, y1: int, x2: int, y2: int, img_shape) -> Tuple[bool, str]:
+        """外置相机专用：只允许“看起来是竖着”的检测框触发撞倒流程。
+
+        这个过滤只用于覆盖导航中的竖瓶发现阶段，不用于后续对准跟踪，
+        避免机器人靠近后画面变化导致目标丢失。
+        """
+        box_w = max(1, x2 - x1)
+        box_h = max(1, y2 - y1)
+        aspect = box_h / float(box_w)
+        if aspect < self.vertical_min_aspect_ratio:
+            return False, f'aspect h/w={aspect:.2f} < {self.vertical_min_aspect_ratio:.2f}'
+
+        h, w = img_shape[:2]
+        area_ratio = (box_w * box_h) / float(max(1, h * w))
+        if self.vertical_max_area_ratio > 0 and area_ratio > self.vertical_max_area_ratio:
+            return False, f'area={area_ratio:.2f} > {self.vertical_max_area_ratio:.2f}'
+
+        return True, f'aspect h/w={aspect:.2f}'
+
+    def update_lie_confirmation(self, cls_name: str, tx: int, ty: int, required_frames: Optional[int] = None, stable_px: Optional[float] = None) -> bool:
+        frame_gate = max(1, required_frames or self.lying_discovery_confirm_frames)
+        base_gate_px = stable_px if stable_px is not None else self.lying_stable_px
+        # 已有候选后允许更大的重捕获范围：小车还在动、YOLO 框会跳，60px 之类的门槛太容易清零。
+        gate_px = self.lying_reacquire_px if self.lie_confirm_count > 0 else base_gate_px
+        same_class = self.lying_class_agnostic_confirmation or self.lie_pending_cls == cls_name
+        same_target = (
+            same_class
+            and self.lie_pending_tx is not None
+            and math.hypot(tx - self.lie_pending_tx, ty - self.lie_pending_ty) <= gate_px
+        )
+        if same_target:
+            self.lie_confirm_count += 1
+            self.lie_pending_cls = cls_name
+            self.lie_pending_tx = 0.65 * self.lie_pending_tx + 0.35 * tx
+            self.lie_pending_ty = 0.65 * self.lie_pending_ty + 0.35 * ty
+            self.lie_miss_count = 0
+        else:
+            self.lie_confirm_count = 1
+            self.lie_pending_cls = cls_name
+            self.lie_pending_tx = tx
+            self.lie_pending_ty = ty
+            self.lie_miss_count = 0
+        return self.lie_confirm_count >= frame_gate
+
+    def update_vertical_confirmation(self, cls_name: str, tx: int, ty: int) -> bool:
+        same_target = (
+            self.vertical_pending_cls == cls_name
+            and self.vertical_pending_tx is not None
+            and math.hypot(tx - self.vertical_pending_tx, ty - self.vertical_pending_ty) <= self.discovery_stable_px
+        )
+        if same_target:
+            self.vertical_confirm_count += 1
+            self.vertical_pending_tx = 0.5 * self.vertical_pending_tx + 0.5 * tx
+            self.vertical_pending_ty = 0.5 * self.vertical_pending_ty + 0.5 * ty
+        else:
+            self.vertical_confirm_count = 1
+            self.vertical_pending_cls = cls_name
+            self.vertical_pending_tx = tx
+            self.vertical_pending_ty = ty
+        return self.vertical_confirm_count >= self.discovery_confirm_frames
+
+    # =========================
+    # 视觉打断入口
+    # =========================
+    def reset_vision_tracking(self, preserve_collapse_context: bool = False):
+        keep_expected_cls = self.expected_lie_cls_after_collapse if preserve_collapse_context else None
+        keep_locked_collapse_cls = self.locked_collapse_cls if preserve_collapse_context else None
+        keep_grab_from_collapse = self.grab_from_collapse if preserve_collapse_context else False
+        keep_reseek_count = self.post_collapse_reseek_count if preserve_collapse_context else 0
+
+        self.locked_grab_cls = None
+        self.locked_collapse_cls = None
+        # v12：竖瓶撞倒后，保留“刚才被撞倒的类别”，让内置相机重捕获时优先找它。
+        self.expected_lie_cls_after_collapse = None
+        self.grab_from_collapse = False
+        self.post_collapse_reseek_count = 0
+        self.anchor_tx, self.anchor_ty = None, None
+        self.smooth_tx, self.smooth_ty, self.smooth_angle = None, None, None
+        self.collapse_smooth_tx = None
+        self.collapse_align_start_time = None
+        self.aligned_grab_count = 0
+        self.aligned_collapse_count = 0
+        self.lost_patience = 0
+        self.seek_lost_frames = 0
+        self.z_locked = False
+        self.grab_align_start_time = None
+        self.grab_tracking_miss_count = 0
+        self.grab_aligned_miss_count = 0
+        self.reset_discovery_confirmation()
+        self.expected_lie_cls_after_collapse = keep_expected_cls
+        self.locked_collapse_cls = keep_locked_collapse_cls
+        self.grab_from_collapse = keep_grab_from_collapse
+        self.post_collapse_reseek_count = keep_reseek_count
+        self.pid_x_grab.reset()
+        self.pid_y_grab.reset()
+        self.pid_z_grab.reset()
+        self.pid_yaw_collapse.reset()
+
+    def begin_interrupt_for_lie_bottle(self):
+        if self.task_state != TASK_COVERAGE_NAV:
+            return
+        self.task_state = TASK_INTERRUPTING
+        self.expected_lie_cls_after_collapse = None
+        self.grab_from_collapse = False
+        self.post_collapse_reseek_count = 0
+        self.breakpoint_pose = self.get_robot_pose_in_map() or self.fallback_breakpoint_pose()
+        self.get_logger().info(
+            f'检测到躺瓶：目标类型={self.locked_grab_cls}({self.target_display_name(self.locked_grab_cls)})，分类={self.category_display_name(self.locked_grab_cls)}，暂停覆盖导航，准备对准夹取。'
+        )
+
+        def after_cancel():
+            self.action_in_progress = False
+            self.grab_align_start_time = time.time()
+            self.task_state = TASK_ALIGN_GRAB
+            self.speak_detected_target(self.locked_grab_cls, repeat_cooldown_sec=8.0)
+            self.get_logger().info(
+                f'覆盖导航已暂停，进入躺瓶对准：目标类型={self.locked_grab_cls}({self.target_display_name(self.locked_grab_cls)})，分类={self.category_display_name(self.locked_grab_cls)}。'
+            )
+
+        self.action_in_progress = True
+        self.cancel_current_nav_and_then(after_cancel)
+
+    def begin_interrupt_for_vertical_bottle(self):
+        if self.task_state != TASK_COVERAGE_NAV:
+            return
+        self.task_state = TASK_INTERRUPTING
+        self.expected_lie_cls_after_collapse = None
+        self.grab_from_collapse = False
+        self.post_collapse_reseek_count = 0
+        self.breakpoint_pose = self.get_robot_pose_in_map() or self.fallback_breakpoint_pose()
+        self.get_logger().info(
+            f'检测到竖瓶：目标类型={self.locked_collapse_cls}({self.target_display_name(self.locked_collapse_cls)})，分类={self.category_display_name(self.locked_collapse_cls)}，暂停覆盖导航，准备撞倒。'
+        )
+
+        def after_cancel():
+            # 先闭合爪子，保持你原 1.py 的撞击前准备动作
+            self.send_gripper_goal(2, 0.5)
+            self.speak_detected_target(self.locked_collapse_cls, repeat_cooldown_sec=8.0)
+            self.get_logger().info(
+                f'覆盖导航已暂停，闭合爪子后进入竖瓶对准：目标类型={self.locked_collapse_cls}({self.target_display_name(self.locked_collapse_cls)})，分类={self.category_display_name(self.locked_collapse_cls)}。'
+            )
+            self._timer_prep_collapse = self.create_timer(0.5, self._start_align_collapse)
+
+        self.action_in_progress = True
+        self.cancel_current_nav_and_then(after_cancel)
+
+    # =========================
+    # 内置相机：躺瓶检测 / 对准 / 夹取
+    # =========================
+    def internal_cam_cb(self, msg: Image):
+        if self.action_in_progress or self.is_inferencing:
+            return
+        if self.task_state not in [TASK_COVERAGE_NAV, TASK_SEEK_LYING, TASK_ALIGN_GRAB]:
+            return
+
+        self.is_inferencing = True
+        try:
+            img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            h, w, _ = img.shape
+            aim_x = w // 2
+
+            if self.task_state in [TASK_COVERAGE_NAV, TASK_SEEK_LYING]:
+                # 重要：覆盖导航中没有发现瓶子时，不能 publish 零速度，否则会抢 Nav2 的 cmd_vel。
+                found = self.detect_lie_bottle_in_frame(img, aim_x)
+                if found:
+                    if self.task_state == TASK_COVERAGE_NAV:
+                        self.begin_interrupt_for_lie_bottle()
+                    else:
+                        self.grab_from_collapse = True
+                        self.grab_align_start_time = time.time()
+                        self.task_state = TASK_ALIGN_GRAB
+                        self.speak_detected_target(self.locked_grab_cls, repeat_cooldown_sec=8.0)
+                        self.get_logger().info(
+                            f'竖瓶已倒地，内置相机按普通躺瓶逻辑锁定，进入夹取对准：目标类型={self.locked_grab_cls}({self.target_display_name(self.locked_grab_cls)})，分类={self.category_display_name(self.locked_grab_cls)}。'
+                        )
+                else:
+                    if self.task_state == TASK_SEEK_LYING:
+                        self.seek_lost_frames += 1
+                        if self.seek_lost_frames > self.MAX_SEEK_LYING_FRAMES:
+                            self.get_logger().warn('撞倒后长时间未找到躺瓶，放弃本次处理并返回断点继续覆盖。')
+                            self.resume_after_failed_handling()
+                    cv2.putText(img, 'COVERAGE/SEEK: scanning bottle', (20, 40),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+
+            elif self.task_state == TASK_ALIGN_GRAB:
+                self.align_grab_with_internal_camera(img, aim_x, h)
+
+            if self.show_debug_image:
+                cv2.imshow('Internal Tracking View', img)
+                cv2.waitKey(1)
+        finally:
+            self.is_inferencing = False
+
+    def detect_lie_bottle_in_frame(self, img, aim_x: int) -> bool:
+        if not self.detection_trigger_allowed():
+            return False
+
+        results = self.model_grab(img, verbose=False)
+        candidates = []
+        for r in results:
+            for box in r.boxes:
+                cls_name = self.model_grab.names[int(box.cls[0])]
+                if cls_name not in self.GRAB_CLASSES:
+                    continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                passed, conf, reason = self.box_passes_lie_discovery_filters(
+                    box, x1, y1, x2, y2, img.shape,
+                    use_seek_thresholds=(self.task_state == TASK_SEEK_LYING and not self.post_collapse_use_normal_lie_logic),
+                    cls_name=cls_name,
+                )
+                if self.draw_all_grab_detections:
+                    color = (0, 220, 0) if passed else (80, 80, 80)
+                    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+                    cv2.putText(
+                        img,
+                        f'{cls_name}/{self.category_short_name(cls_name)} {conf:.2f} {reason[:18]}',
+                        (x1, max(18, y1 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        color,
+                        1,
+                    )
+                if not passed:
+                    continue
+                tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                # 先按接近画面中心排序，再按置信度排序。撞倒后优先找刚刚被外置相机锁定的类别，
+                # 但不强制只找它，避免内置模型偶发输出相近类别时完全丢失。
+                expected_penalty = 0
+                if (
+                    self.task_state == TASK_SEEK_LYING
+                    and self.post_collapse_prefer_expected_class
+                    and self.expected_lie_cls_after_collapse is not None
+                    and cls_name != self.expected_lie_cls_after_collapse
+                ):
+                    expected_penalty = 45
+                candidates.append((abs(tx - aim_x) + expected_penalty, -conf, cls_name, tx, ty, (x1, y1, x2, y2)))
+
+        if not candidates:
+            if self.hold_lie_confirmation_on_miss():
+                self.brake_for_lie_candidate()
+                required_frames = self.get_current_lie_required_frames()
+                cv2.putText(
+                    img,
+                    f'lying hold {self.lie_confirm_count}/{required_frames} miss {self.lie_miss_count}/{self.lying_confirm_miss_tolerance_frames}',
+                    (20, 75),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.60,
+                    (0, 255, 255),
+                    2,
+                )
+                return False
+            return False
+
+        if self.lie_pending_tx is not None and self.lie_confirm_count > 0:
+            candidates.sort(key=lambda item: (math.hypot(item[3] - self.lie_pending_tx, item[4] - self.lie_pending_ty), item[1], item[0]))
+        else:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+        best = candidates[0]
+        cls_name, tx, ty, box_xyxy = best[2], best[3], best[4], best[5]
+
+        required_frames = self.get_current_lie_required_frames()
+        stable_px = self.get_current_lie_stable_px()
+
+        # 防单帧误检：覆盖阶段适中确认；撞倒后寻找阶段用较短确认，避免漏掉已经倒下的瓶子。
+        if not self.update_lie_confirmation(cls_name, tx, ty, required_frames, stable_px):
+            self.log_detection_info(
+                '内置相机躺瓶候选',
+                cls_name,
+                conf=-best[1],
+                tx=tx,
+                ty=ty,
+                extra=f'确认={self.lie_confirm_count}/{required_frames}，状态={self.task_state}',
+            )
+            self.brake_for_lie_candidate()
+            cv2.putText(
+                img,
+                f'lying candidate {self.lie_confirm_count}/{required_frames}',
+                (20, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 255),
+                2,
+            )
+            return False
+
+        self.locked_grab_cls = cls_name
+        self.log_detection_info(
+            '内置相机确认躺瓶目标',
+            cls_name,
+            conf=-best[1],
+            tx=tx,
+            ty=ty,
+            extra='已锁定，准备进入夹取对准',
+            throttle_sec=0.0,
+        )
+        self.smooth_tx, self.smooth_ty = tx, ty
+        self.smooth_angle = get_bottle_angle_and_draw(img, *box_xyxy)
+        self.anchor_tx, self.anchor_ty = self.smooth_tx, self.smooth_ty
+
+        self.aligned_grab_count = 0
+        self.lost_patience = 0
+        self.seek_lost_frames = 0
+        self.z_locked = False
+        self.pid_x_grab.reset()
+        self.pid_y_grab.reset()
+        self.pid_z_grab.reset()
+        self.reset_lie_confirmation()
+        return True
+
+    def align_grab_with_internal_camera(self, img, aim_x: int, h: int):
+        if self.grab_align_start_time is None:
+            self.grab_align_start_time = time.time()
+        if time.time() - self.grab_align_start_time > self.grab_max_align_sec:
+            self.get_logger().warn(
+                f'躺瓶对准超过 {self.grab_max_align_sec:.1f}s，判定为误检/不可达目标，停止视觉接管并返回断点。'
+            )
+            self.resume_after_failed_handling()
+            return
+
+        aim_y = h // 2 - 20
+        results = self.model_grab(img, verbose=False)
+        candidates = []
+        for r in results:
+            for box in r.boxes:
+                cls_name = self.model_grab.names[int(box.cls[0])]
+                if cls_name != self.locked_grab_cls:
+                    if not self.grab_tracking_allow_any_grab_class or cls_name not in self.GRAB_CLASSES:
+                        continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                passed_track = self.box_passes_lie_tracking_filters(box, x1, y1, x2, y2, img.shape, cls_name=cls_name)
+                if self.draw_all_grab_detections:
+                    color = (0, 220, 0) if passed_track else (80, 80, 80)
+                    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+                    cv2.putText(img, f'TRACK {cls_name}/{self.category_short_name(cls_name)}', (x1, max(18, y1 - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+                if not passed_track:
+                    continue
+                tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                class_penalty = 0 if cls_name == self.locked_grab_cls else 35
+                if (
+                    self.grab_from_collapse
+                    and self.post_collapse_prefer_expected_class
+                    and self.expected_lie_cls_after_collapse is not None
+                    and cls_name != self.expected_lie_cls_after_collapse
+                ):
+                    class_penalty += 35
+                candidates.append((tx, ty, (x1, y1, x2, y2), cls_name, class_penalty))
+
+        target_box = None
+        if candidates:
+            candidates.sort(key=lambda item: math.hypot(item[0] - self.anchor_tx, item[1] - self.anchor_ty) + item[4])
+            best_dist = math.hypot(candidates[0][0] - self.anchor_tx, candidates[0][1] - self.anchor_ty)
+            if best_dist < self.MAX_TRACKING_DIST:
+                target_box = candidates[0][2]
+                self.locked_grab_cls = candidates[0][3]
+                self.anchor_tx, self.anchor_ty = candidates[0][0], candidates[0][1]
+
+        if target_box is None:
+            self.grab_tracking_miss_count += 1
+            self.drive_chassis(0, 0, 0)
+            if self.grab_tracking_miss_count <= self.grab_aligned_miss_tolerance_frames:
+                cv2.putText(img, f'grab hold miss {self.grab_tracking_miss_count}/{self.grab_aligned_miss_tolerance_frames}',
+                            (20, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 255), 2)
+                return
+            self.lost_patience += 1
+            if self.lost_patience > self.tracking_lost_patience_frames:
+                if (
+                    self.grab_from_collapse
+                    and self.post_collapse_reseek_on_align_lost
+                    and self.post_collapse_reseek_count < self.post_collapse_reseek_max_times
+                ):
+                    self.post_collapse_reseek_count += 1
+                    self.get_logger().warn(
+                        f'撞倒后的躺瓶对准中丢失，返回 SEEK_LYING 重新找瓶 '
+                        f'({self.post_collapse_reseek_count}/{self.post_collapse_reseek_max_times})。'
+                    )
+                    self.drive_chassis(0, 0, 0)
+                    self.reset_vision_tracking(preserve_collapse_context=True)
+                    self.task_state = TASK_SEEK_LYING
+                    self.action_in_progress = True
+                    self._timer_post_collapse_reseek = self.create_timer(
+                        self.post_collapse_reseek_delay_sec,
+                        self._finish_post_collapse_reseek_delay,
+                    )
+                else:
+                    self.get_logger().warn('躺瓶跟踪丢失，返回断点继续覆盖。')
+                    if self.breakpoint_pose is not None:
+                        self.resume_after_failed_handling()
+                    else:
+                        self.task_state = TASK_COVERAGE_NAV
+            return
+
+        self.lost_patience = 0
+        self.grab_tracking_miss_count = 0
+        x1, y1, x2, y2 = target_box
+        tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+        self.log_detection_info(
+            '内置相机对准跟踪目标',
+            self.locked_grab_cls,
+            tx=tx,
+            ty=ty,
+            extra=f'err_x={tx - aim_x:.0f}px，err_y={ty - aim_y:.0f}px，状态={self.task_state}',
+        )
+        raw_angle = get_bottle_angle_and_draw(img, x1, y1, x2, y2)
+
+        self.smooth_tx = self.ALPHA * tx + (1 - self.ALPHA) * self.smooth_tx
+        self.smooth_ty = self.ALPHA * ty + (1 - self.ALPHA) * self.smooth_ty
+        self.smooth_angle = self.ALPHA * raw_angle + (1 - self.ALPHA) * self.smooth_angle
+        err_x, err_y = self.smooth_tx - aim_x, self.smooth_ty - aim_y
+
+        if self.z_locked:
+            if abs(self.smooth_angle) > 8:
+                self.z_locked = False
+        else:
+            if abs(self.smooth_angle) < 5:
+                self.z_locked = True
+
+        if abs(err_x) < 15 and abs(err_y) < 15 and self.z_locked:
+            self.grab_aligned_miss_count = 0
+            self.aligned_grab_count += 1
+            if self.aligned_grab_count >= self.REQUIRED_ALIGNED_FRAMES:
+                self.drive_chassis(0, 0, 0)
+                self.task_state = TASK_GRABBING
+                self.execute_grabbing_pipeline()
+        else:
+            if self.aligned_grab_count > 0:
+                self.grab_aligned_miss_count += 1
+                if self.grab_aligned_miss_count > self.grab_aligned_miss_tolerance_frames:
+                    self.aligned_grab_count = 0
+                    self.grab_aligned_miss_count = 0
+            vx = self.pid_x_grab.compute(-err_y)
+            vy = -self.pid_y_grab.compute(err_x)
+            near_center_for_rotation = (
+                abs(err_x) <= self.grab_rotation_xy_gate_px
+                and abs(err_y) <= self.grab_rotation_xy_gate_px
+            )
+            if self.z_locked:
+                vz = 0.0
+            elif self.grab_rotate_only_when_near_center and not near_center_for_rotation:
+                # 先平移到抓取工作区附近，再转向。这样误检时不会一进入对准就原地旋转。
+                vz = 0.0
+            else:
+                vz = self.pid_z_grab.compute(self.smooth_angle)
+            self.drive_chassis(vx, vy, vz)
+
+    # =========================
+    # 外置相机：只检测竖瓶子集合 / 对准 / 撞倒
+    # =========================
+    def external_cam_cb(self, msg: Image):
+        if self.action_in_progress or self.is_inferencing:
+            return
+        if self.task_state not in [TASK_COVERAGE_NAV, TASK_ALIGN_COLLAPSE]:
+            return
+
+        self.is_inferencing = True
+        try:
+            img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            h, w = img.shape[:2]
+            aim_x = w // 2
+
+            if self.task_state == TASK_COVERAGE_NAV:
+                found = self.detect_vertical_bottle_in_frame(img, aim_x)
+                if found:
+                    self.begin_interrupt_for_vertical_bottle()
+                else:
+                    cv2.putText(img, 'COVERAGE: scanning vertical bottle', (20, 40),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)
+
+            elif self.task_state == TASK_ALIGN_COLLAPSE:
+                self.align_collapse_with_external_camera(img, aim_x)
+
+            if self.show_debug_image:
+                cv2.imshow('External Impact View', img)
+                cv2.waitKey(1)
+        finally:
+            self.is_inferencing = False
+
+    def detect_vertical_bottle_in_frame(self, img, aim_x: int) -> bool:
+        if not self.detection_trigger_allowed():
+            return False
+
+        results = self.model_collapse(img, verbose=False)
+        candidates = []
+        rejected_by_shape = 0
+        rejected_by_class = 0
+        for r in results:
+            for box in r.boxes:
+                cls_name = self.model_collapse.names[int(box.cls[0])]
+                if cls_name not in self.VERTICAL_CLASSES:
+                    rejected_by_class += 1
+                    continue
+                x1, y1, x2, y2 = map(int, box.xyxy[0])
+                passed, conf = self.box_passes_discovery_filters(box, x1, y1, x2, y2, img.shape)
+                if not passed:
+                    continue
+                vertical_ok, _ = self.box_passes_vertical_shape_filter(x1, y1, x2, y2, img.shape)
+                if not vertical_ok:
+                    rejected_by_shape += 1
+                    continue
+                tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                if self.show_debug_image:
+                    cv2.rectangle(img, (x1, y1), (x2, y2), (0, 180, 255), 2)
+                    cv2.putText(
+                        img,
+                        f'VERT {cls_name}/{self.category_short_name(cls_name)} {conf:.2f}',
+                        (x1, max(18, y1 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        (0, 180, 255),
+                        1,
+                    )
+                candidates.append((abs(tx - aim_x), -conf, cls_name, tx, ty, (x1, y1, x2, y2)))
+
+        if rejected_by_class or rejected_by_shape:
+            cv2.putText(
+                img,
+                f'ext reject class:{rejected_by_class} shape:{rejected_by_shape}',
+                (20, 105),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (160, 160, 255),
+                2,
+            )
+
+        if not candidates:
+            self.reset_vertical_confirmation()
+            return False
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        best = candidates[0]
+        cls_name, tx, ty = best[2], best[3], best[4]
+
+        # 防单帧误检：连续稳定多帧后才真正取消 Nav2。
+        if not self.update_vertical_confirmation(cls_name, tx, ty):
+            self.log_detection_info(
+                '外置相机竖瓶候选',
+                cls_name,
+                conf=-best[1],
+                tx=tx,
+                ty=ty,
+                extra=f'确认={self.vertical_confirm_count}/{self.discovery_confirm_frames}，状态={self.task_state}',
+            )
+            cv2.putText(
+                img,
+                f'vertical candidate {self.vertical_confirm_count}/{self.discovery_confirm_frames}',
+                (20, 75),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 255),
+                2,
+            )
+            return False
+
+        self.locked_collapse_cls = cls_name
+        self.log_detection_info(
+            '外置相机确认竖瓶目标',
+            cls_name,
+            conf=-best[1],
+            tx=tx,
+            ty=ty,
+            extra='已锁定，准备暂停覆盖并撞倒',
+            throttle_sec=0.0,
+        )
+        self.anchor_tx, self.anchor_ty = tx, ty
+        self.collapse_smooth_tx = float(tx)
+        self.collapse_align_start_time = None
+        self.aligned_collapse_count = 0
+        self.lost_patience = 0
+        self.pid_yaw_collapse.reset()
+        self.reset_vertical_confirmation()
+        return True
+
+    def _start_align_collapse(self):
+        self.destroy_timer_safe('_timer_prep_collapse')
+        self.action_in_progress = False
+        self.task_state = TASK_ALIGN_COLLAPSE
+        self.collapse_align_start_time = time.time()
+        self.get_logger().info(
+            f'进入竖瓶对准阶段。aim_x 偏置={self.collapse_aim_x_offset_px:.0f}px，'
+            f'死区={self.DEADZONE_X_COLLAPSE:.0f}px，连续对准={self.collapse_required_aligned_frames}帧。'
+        )
+
+    def align_collapse_with_external_camera(self, img, aim_x: int):
+        if self.collapse_align_start_time is None:
+            self.collapse_align_start_time = time.time()
+        if time.time() - self.collapse_align_start_time > self.collapse_align_timeout_sec:
+            self.get_logger().warn(
+                f'竖瓶对准超过 {self.collapse_align_timeout_sec:.1f}s，放弃本次处理并返回断点。'
+            )
+            self.resume_after_failed_handling()
+            return
+
+        results = self.model_collapse(img, verbose=False)
+        candidates = []
+        for r in results:
+            for box in r.boxes:
+                if self.model_collapse.names[int(box.cls[0])] == self.locked_collapse_cls:
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+                    candidates.append((tx, ty, (x1, y1, x2, y2)))
+
+        target_box = None
+        if candidates:
+            candidates.sort(key=lambda item: math.hypot(item[0] - self.anchor_tx, item[1] - self.anchor_ty))
+            if math.hypot(candidates[0][0] - self.anchor_tx, candidates[0][1] - self.anchor_ty) < self.collapse_tracking_max_dist_px:
+                target_box = candidates[0][2]
+                self.anchor_tx, self.anchor_ty = candidates[0][0], candidates[0][1]
+
+        if target_box is None:
+            self.lost_patience += 1
+            self.drive_chassis(0, 0, 0)
+            if self.lost_patience > 50:
+                self.get_logger().warn('竖瓶跟踪丢失，返回断点继续覆盖。')
+                self.resume_after_failed_handling()
+            return
+
+        self.lost_patience = 0
+        tx = ((target_box[0] + target_box[2]) // 2)
+        if self.collapse_smooth_tx is None:
+            self.collapse_smooth_tx = float(tx)
+        else:
+            self.collapse_smooth_tx = (
+                self.collapse_smooth_alpha * float(tx)
+                + (1.0 - self.collapse_smooth_alpha) * float(self.collapse_smooth_tx)
+            )
+
+        desired_aim_x = float(aim_x) + self.collapse_aim_x_offset_px
+        err_x = self.collapse_smooth_tx - desired_aim_x
+        self.log_detection_info(
+            '外置相机对准跟踪竖瓶',
+            self.locked_collapse_cls,
+            tx=self.collapse_smooth_tx,
+            ty=(target_box[1] + target_box[3]) // 2,
+            extra=f'err_x={err_x:.0f}px，对准={self.aligned_collapse_count}/{self.collapse_required_aligned_frames}',
+        )
+
+        # 调试可视化：蓝线是相机中心，黄线是实际撞击 aim_x（加了偏置），红点是平滑后的目标中心。
+        ih = img.shape[0]
+        cv2.line(img, (int(aim_x), 0), (int(aim_x), ih), (255, 0, 0), 1)
+        cv2.line(img, (int(desired_aim_x), 0), (int(desired_aim_x), ih), (0, 255, 255), 2)
+        cv2.circle(img, (int(self.collapse_smooth_tx), (target_box[1] + target_box[3]) // 2), 5, (0, 0, 255), -1)
+        cv2.putText(
+            img,
+            f'collapse err_x={err_x:.1f}px tof_med={self.get_filtered_tof_mm()}mm aligned={self.aligned_collapse_count}/{self.collapse_required_aligned_frames}',
+            (20, 75),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.60,
+            (0, 255, 255),
+            2,
+        )
+
+        if abs(err_x) < self.DEADZONE_X_COLLAPSE:
+            self.aligned_collapse_count += 1
+            self.drive_chassis(0, 0, 0)
+            if self.aligned_collapse_count >= self.collapse_required_aligned_frames:
+                self.drive_chassis(0, 0, 0)
+                self.task_state = TASK_COLLAPSING
+                self.action_in_progress = True
+                self.get_logger().info('竖瓶已稳定对准，短暂停车采样 ToF 后执行撞击。')
+                self._timer_collapse_settle = self.create_timer(
+                    self.collapse_settle_before_impact_sec,
+                    self.execute_collapse_pipeline,
+                )
+        else:
+            self.aligned_collapse_count = 0
+            vz = max(-self.collapse_yaw_max_cmd, min(self.pid_yaw_collapse.compute(err_x), self.collapse_yaw_max_cmd))
+            self.drive_chassis(0, 0, vz)
+
+    def _finish_post_collapse_reseek_delay(self):
+        self.destroy_timer_safe('_timer_post_collapse_reseek')
+        self.action_in_progress = False
+        self.task_state = TASK_SEEK_LYING
+
+    # =========================
+    # 夹取动作：改动点是“夹住后不再打开爪子”，而是去投放点
+    # =========================
+    def execute_grabbing_pipeline(self):
+        self.action_in_progress = True
+        self.drive_chassis(0, 0, 0)
+        self.speak_event('start_grab', repeat_cooldown_sec=6.0)
+        self._timer_grab_0 = self.create_timer(0.5, self._grab_step_1)
+
+    def _grab_step_1(self):
+        self.destroy_timer_safe('_timer_grab_0')
+        self.send_arm_goal(0.21, 0.0)
+        self._timer_grab_2 = self.create_timer(1.5, self._grab_step_2)
+
+    def _grab_step_2(self):
+        self.destroy_timer_safe('_timer_grab_2')
+        self.send_gripper_goal(2, 0.5)  # 闭合，夹住
+        self._timer_grab_3 = self.create_timer(2.0, self._grab_step_3)
+
+    def _grab_step_3(self):
+        self.destroy_timer_safe('_timer_grab_3')
+
+        # 夹爪闭合后立即记录类别，并直接抬到收纳盒投放高度运输。
+        # 这样到达投放点时只需要伸入盒口开爪，不再临时抬臂。
+        carry_cls, carry_category = self.update_current_carry_from_tracking_context()
+        if self.bin_drop_enabled:
+            transport_z = self.get_current_bin_drop_arm_z()
+            self.get_logger().info(
+                f'已夹住目标，立即抬高运输：类别={carry_cls}({self.target_display_name(carry_cls)})，'
+                f'分类={self.category_display_name(carry_cls)}，运输高度 z={transport_z:.2f}m。'
+            )
+            self.send_arm_goal(self.bin_drop_arm_lift_x, transport_z)
+            self._timer_grab_finish = self.create_timer(self.bin_drop_lift_wait_sec, self._grab_finish)
+        else:
+            self.send_arm_goal(0.16, 0.10)  # 原低风险运输姿态
+            self._timer_grab_finish = self.create_timer(1.5, self._grab_finish)
+
+    def _grab_finish(self):
+        self.destroy_timer_safe('_timer_grab_finish')
+        self.action_in_progress = False
+
+        # 必须先记录类别，再清理 expected_lie_cls_after_collapse。
+        # 如果 _grab_step_3 已经记录过，这里会保持一致；若中途缺失则再兜底记录一次。
+        if self.current_carry_cls is None:
+            self.update_current_carry_from_tracking_context()
+
+        if self.current_carry_category == 'unknown':
+            category_name = '未知类别，默认按饮料瓶'
+        else:
+            category_name = self.category_display_name(self.current_carry_cls)
+
+        self.speak_event('grab_done', repeat_cooldown_sec=6.0)
+        self.get_logger().info(
+            f'目标已夹住：类别={self.current_carry_cls}({self.target_display_name(self.current_carry_cls)})，分类={category_name}，准备导航到对应投放点。'
+        )
+
+        self.grab_from_collapse = False
+        self.expected_lie_cls_after_collapse = None
+        self.post_collapse_reseek_count = 0
+        self.navigate_to_dropoff()
+
+    def navigate_to_dropoff(self):
+        self.task_state = TASK_NAV_TO_DROPOFF
+        pose = self.get_dropoff_pose_for_current_target()
+
+        if self.current_carry_category == 'can':
+            self.speak_event('go_can_area', repeat_cooldown_sec=6.0)
+            self.get_logger().info(
+                f'前往易拉罐投放点: X={self.can_dropoff_x:.2f}, '
+                f'Y={self.can_dropoff_y:.2f}, Yaw={self.can_dropoff_yaw:.2f}'
+            )
+        else:
+            self.speak_event('go_bottle_area', repeat_cooldown_sec=6.0)
+            self.get_logger().info(
+                f'前往饮料瓶投放点: X={self.dropoff_x:.2f}, '
+                f'Y={self.dropoff_y:.2f}, Yaw={self.dropoff_yaw:.2f}'
+            )
+
+        self.send_single_nav_goal(pose, NAV_MODE_DROPOFF)
+
+    # =========================
+    # 竖瓶撞倒动作：撞倒后不恢复覆盖，而是进入 SEEK_LYING 用内置相机找躺瓶
+    # =========================
+    def execute_collapse_pipeline(self):
+        self.destroy_timer_safe('_timer_collapse_settle')
+        self.action_in_progress = True
+        self.drive_chassis(0, 0, 0)
+        target_z = 0.15 if self.locked_collapse_cls in self.TALL_GROUP else 0.07
+        self.send_arm_goal(0.16, target_z)
+        self._timer_collapse_2 = self.create_timer(1.0, self._collapse_step_2)
+
+    def _collapse_step_2(self):
+        self.destroy_timer_safe('_timer_collapse_2')
+        self._timer_collapse_3 = self.create_timer(1.0, self._collapse_step_3)
+
+    def _collapse_step_3(self):
+        self.destroy_timer_safe('_timer_collapse_3')
+        dist_mm = self.get_filtered_tof_mm()
+        raw_target_distance_m = max(0.0, (dist_mm + self.collapse_extra_distance_mm) / 1000.0)
+        target_distance_m = max(self.collapse_min_distance_m, min(self.collapse_max_distance_m, raw_target_distance_m))
+        speed = self.collapse_impact_speed
+        travel_time = target_distance_m / speed
+        travel_time = max(self.collapse_min_travel_time, min(self.collapse_max_travel_time, travel_time))
+
+        self.get_logger().info(
+            f'ToF中值={dist_mm}mm，额外推过={self.collapse_extra_distance_mm:.0f}mm，'
+            f'冲撞距离限制=[{self.collapse_min_distance_m:.2f}, {self.collapse_max_distance_m:.2f}]m，'
+            f'原始距离={raw_target_distance_m:.2f}m，实际≈{target_distance_m:.2f}m，'
+            f'时间={travel_time:.2f}s，速度={speed:.2f}m/s'
+        )
+        self.drive_chassis(vx=speed, vy=0.0, vz=0.0)
+        self._timer_collapse_finish = self.create_timer(travel_time, self._collapse_finish)
+
+    def _collapse_finish(self):
+        self.destroy_timer_safe('_timer_collapse_finish')
+        self.drive_chassis(0, 0, 0)
+        self.send_arm_goal(0.16, 0.10)
+        self.send_gripper_goal(1, 0.5)  # 撞倒后打开，为下一步夹取做准备
+        self.action_in_progress = True
+        self._timer_after_collapse_seek = self.create_timer(0.8, self._after_collapse_seek_lie)
+
+    def _after_collapse_seek_lie(self):
+        self.destroy_timer_safe('_timer_after_collapse_seek')
+        # v12：reset 之前先保存刚刚被外置相机锁定并撞倒的类别。
+        # 之后 SEEK/ALIGN 会把这个类别临时当作 force_lying，并优先选择它，
+        # 避免撞倒后第一帧锁错、后续对准丢失。
+        self.expected_lie_cls_after_collapse = self.locked_collapse_cls
+        self.grab_from_collapse = True
+        self.post_collapse_reseek_count = 0
+        self.reset_vision_tracking(preserve_collapse_context=True)
+        self.action_in_progress = False
+        self.task_state = TASK_SEEK_LYING
+        self.get_logger().info(
+            f'竖瓶撞倒完成，开始用内置相机按普通躺瓶逻辑寻找倒地瓶并夹取。'
+            f'预期类别={self.expected_lie_cls_after_collapse}({self.target_display_name(self.expected_lie_cls_after_collapse)})'
+        )
+
+    # =========================
+    # 投放与返回续扫
+    # =========================
+    def update_current_carry_from_tracking_context(self):
+        """从当前视觉锁定上下文中记录爪子里夹住的目标类别和分类。
+
+        正常躺瓶流程优先使用 locked_grab_cls；竖瓶撞倒后夹取时，
+        expected_lie_cls_after_collapse 作为兜底。该函数会在夹取后立即抬臂前调用，
+        确保可以根据饮料瓶/易拉罐选择不同的运输/投放高度。
+        """
+        carry_cls = self.locked_grab_cls or self.expected_lie_cls_after_collapse
+        self.current_carry_cls = carry_cls
+        self.current_carry_category = self.get_target_category(carry_cls)
+        return carry_cls, self.current_carry_category
+
+    def get_current_bin_drop_arm_z(self) -> float:
+        """当前分类对应的收纳盒投放高度。未知类别默认按饮料瓶盒处理。"""
+        if self.current_carry_category == 'can':
+            return self.can_bin_drop_arm_z
+        return self.bottle_bin_drop_arm_z
+
+    def execute_dropoff_pipeline(self):
+        self.task_state = TASK_DROPPING
+        self.action_in_progress = True
+        self.drive_chassis(0, 0, 0)
+
+        if self.bin_drop_enabled:
+            drop_z = self.get_current_bin_drop_arm_z()
+            self.get_logger().info(
+                f'到达收纳盒投放点，机械臂已按收纳盒高度运输，准备直接伸入盒口投放：'
+                f'类别={self.current_carry_cls}({self.target_display_name(self.current_carry_cls)})，'
+                f'分类={self.category_display_name(self.current_carry_cls)}，投放高度 z={drop_z:.2f}m。'
+            )
+        else:
+            self.get_logger().info('bin_drop_enabled=False，使用原来的低位开爪投放流程。')
+
+        self._timer_drop_1 = self.create_timer(0.5, self._drop_step_1)
+
+    def _drop_step_1(self):
+        self.destroy_timer_safe('_timer_drop_1')
+        if not self.bin_drop_enabled:
+            # 兼容旧逻辑：放低到地面高度再开爪。
+            self.send_arm_goal(0.21, 0.0)
+            self._timer_drop_2 = self.create_timer(1.2, self._drop_step_2)
+            return
+
+        # 新逻辑：夹取后已经抬高运输；到达投放点后直接保持高度伸入收纳盒口。
+        drop_z = self.get_current_bin_drop_arm_z()
+        self.send_arm_goal(self.bin_drop_arm_extend_x, drop_z)
+        self._timer_drop_3 = self.create_timer(self.bin_drop_extend_wait_sec, self._drop_step_3)
+
+    def _drop_step_2(self):
+        self.destroy_timer_safe('_timer_drop_2')
+        if not self.bin_drop_enabled:
+            self.send_gripper_goal(1, 0.5)  # 打开，放下
+            self._timer_drop_3 = self.create_timer(1.0, self._drop_step_3)
+            return
+
+        # 正常收纳盒逻辑不会走到这里，保留兜底：若被调用则重新伸入盒口。
+        drop_z = self.get_current_bin_drop_arm_z()
+        self.send_arm_goal(self.bin_drop_arm_extend_x, drop_z)
+        self._timer_drop_3 = self.create_timer(self.bin_drop_extend_wait_sec, self._drop_step_3)
+
+    def _drop_step_3(self):
+        self.destroy_timer_safe('_timer_drop_3')
+        if not self.bin_drop_enabled:
+            self.send_arm_goal(0.16, 0.10)
+            self._timer_drop_finish = self.create_timer(1.0, self._drop_finish)
+            return
+
+        # 到盒口上方后开爪，让瓶子/易拉罐落入收纳盒。
+        self.send_gripper_goal(1, 0.5)
+        self._timer_drop_4 = self.create_timer(self.bin_drop_open_wait_sec, self._drop_step_4)
+
+    def _drop_step_4(self):
+        self.destroy_timer_safe('_timer_drop_4')
+        # 开爪后先收回到低风险运输姿态，再返回断点继续导航。
+        self.send_arm_goal(self.bin_drop_arm_retract_x, self.bin_drop_arm_retract_z)
+        self._timer_drop_finish = self.create_timer(self.bin_drop_retract_wait_sec, self._drop_finish)
+
+    def _drop_finish(self):
+        self.destroy_timer_safe('_timer_drop_finish')
+        self.action_in_progress = False
+        self.get_logger().info(
+            f'投放完成：类别={self.current_carry_cls}({self.target_display_name(self.current_carry_cls)})，分类={self.category_display_name(self.current_carry_cls)}，返回覆盖打断点。'
+        )
+        self.current_carry_cls = None
+        self.current_carry_category = None
+        self._last_detection_log_time = {}
+        self.return_to_breakpoint()
+
+    def return_to_breakpoint(self):
+        self.reset_vision_tracking()
+        self.task_state = TASK_RETURN_BREAKPOINT
+        self.speak_event('return_breakpoint', repeat_cooldown_sec=6.0)
+        if self.breakpoint_pose is None:
+            self.get_logger().warn('没有记录到断点，将直接继续覆盖当前航点。')
+            self.task_state = TASK_COVERAGE_NAV
+            self.send_next_coverage_goal()
+            return
+        self.send_single_nav_goal(self.breakpoint_pose, NAV_MODE_RETURN)
+
+    def resume_after_failed_handling(self):
+        self.drive_chassis(0, 0, 0)
+        self.send_arm_goal(0.16, 0.10)
+        self.send_gripper_goal(1, 0.5)
+        self.action_in_progress = False
+        self.trigger_cooldown_until = time.time() + self.failure_cooldown_sec
+        self.speak_event('too_far', repeat_cooldown_sec=8.0)
+        if self.breakpoint_pose is not None:
+            self.get_logger().info('处理失败，返回断点后继续覆盖。')
+            self.return_to_breakpoint()
+        else:
+            self.get_logger().info('处理失败，未记录断点，直接继续覆盖。')
+            self.reset_vision_tracking()
+            self.task_state = TASK_COVERAGE_NAV
+            self.send_next_coverage_goal()
+
+    # =========================
+    # 退出清理
+    # =========================
+    def shutdown_safely(self):
+        self.drive_chassis(0, 0, 0)
+        try:
+            self.send_arm_goal(0.16, 0.10)
+            self.send_gripper_goal(1, 0.5)
+        except Exception:
+            pass
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = IntegratedCoverageBottleNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        node.get_logger().info('捕获到终止指令，安全停车。')
+    finally:
+        node.shutdown_safely()
+        node.destroy_node()
+        if node.show_debug_image:
+            cv2.destroyAllWindows()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
